@@ -1,0 +1,4 @@
+# NSE equity trading holidays (weekends are handled automatically).
+# Update this list every year from https://www.nseindia.com/resources/exchange-communication-holidays
+# Format: YYYY-MM-DD. /health reports a warning when the current year has no entries.
+holidays: []
