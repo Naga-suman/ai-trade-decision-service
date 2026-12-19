@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.activity import log_event
 from app.models import Notification
 
 log = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ class Notifier:
         except Exception:
             log.exception("could not store notification %s: %s", kind, title)
             n = Notification(kind=kind, severity=severity, title=title, message=message, payload=payload)
+        log_event("notification", status=severity, message=title, kind=kind, detail=message)
         sent: list[str] = []
         for ch in self.channels:
             try:

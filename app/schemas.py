@@ -19,6 +19,11 @@ def _pct(v: Any) -> Any:
     return v
 
 
+def _no_horizon(v: Any) -> Any:
+    """Models answer 0 with NO_TRADE. That means "none"; it must not throw the vote away."""
+    return None if isinstance(v, int | float) and v <= 0 else v
+
+
 class AlertPayload(BaseModel):
     """news-signals `build_alert_payload` output. Unknown keys are kept in the stored raw payload."""
 
@@ -71,6 +76,7 @@ class AIEntryVerdict(BaseModel):
 
     _norm = field_validator("action", "product", mode="before")(_upper)
     _conf = field_validator("confidence", mode="before")(_pct)
+    _horizon = field_validator("time_horizon_minutes", mode="before")(_no_horizon)
 
 
 class AIExitVerdict(BaseModel):

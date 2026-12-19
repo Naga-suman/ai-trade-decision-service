@@ -1,13 +1,15 @@
 """09:00 on trading days: prepare every stock whose news arrived while the market was closed.
 
 Groups the DEFERRED alert-tickers due at today's deferred run by stock, fetches the
-daily picture from kite-connect-analysis, and asks the AI panel for a first read.
+daily picture from analysis-service, and asks the AI panel for a first read.
+Stocks are prepared a few at a time (MAX_CONCURRENT_EVALUATIONS).
 The result is stored as a PRE_OPEN decision that the 09:20 run includes in its
 prompt. No orders are placed here.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections import Counter, defaultdict
@@ -17,10 +19,12 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.activity import activity_context, new_evaluation_id
 from app.ai.base import Vote
 from app.ai.prompts import render
 from app.ai.registry import AIPanel
 from app.config import Settings
+from app.gateways.analysis import AnalysisGateway, together
 from app.gateways.kite import BrokerGateway, GatewayError
 from app.indicators.snapshot import build_snapshot
 from app.market_calendar import Clock, MarketCalendar
@@ -60,6 +64,7 @@ class PreOpenPreparer:
         calendar: MarketCalendar,
         clock: Clock,
         broker: BrokerGateway,
+        analysis: AnalysisGateway,
         panel: AIPanel,
     ) -> None:
         self.s = settings
@@ -68,6 +73,7 @@ class PreOpenPreparer:
         self.calendar = calendar
         self.clock = clock
         self.broker = broker
+        self.analysis = analysis
         self.panel = panel
 
     async def run(self) -> dict[str, int]:
@@ -92,23 +98,36 @@ class PreOpenPreparer:
                 if a not in groups[t.symbol]:
                     groups[t.symbol].append(a)
             log.info("pre-open: %d stock(s) with overnight news", len(groups))
-            done = 0
-            for symbol, alerts in groups.items():
-                try:
-                    await self._prepare(symbol, alerts)
-                    done += 1
-                except Exception:
-                    log.exception("pre-open preparation for %s failed", symbol)
-            return {"stocks": len(groups), "prepared": done}
+            limit = asyncio.Semaphore(self.s.max_concurrent_evaluations)
+
+            async def prepare(symbol: str, alerts: list[Alert]) -> bool:
+                async with limit:
+                    try:
+                        with activity_context(evaluation_id=new_evaluation_id(), kind="PRE_OPEN"):
+                            await self._prepare(symbol, alerts)
+                        return True
+                    except Exception:
+                        log.exception("pre-open preparation for %s failed", symbol)
+                        return False
+
+            done = await asyncio.gather(*(prepare(symbol, alerts) for symbol, alerts in groups.items()))
+            return {"stocks": len(groups), "prepared": sum(done)}
 
     async def _prepare(self, symbol: str, alerts: list[Alert]) -> None:
         try:
-            quote = await self.broker.quote(symbol)
-            daily = await self.broker.scan(symbol, "day", self.s.daily_scan_days)
+            quote, analysis = await together(
+                self.broker.quote(symbol),
+                self.analysis.analyze_stock(
+                    symbol,
+                    self.calendar.local(self.clock.now()),
+                    calls=("scan_day", "signals_day", "relative_strength", "market"),
+                    required=("scan_day", "signals_day"),
+                ),
+            )
         except GatewayError as exc:
             log.warning("pre-open data for %s unavailable: %s", symbol, exc)
             return
-        snapshot = build_snapshot(symbol, quote, None, daily)
+        snapshot = build_snapshot(symbol, quote, analysis)
         news = "\n".join(
             f"- [{(a.payload or {}).get('source_name')}] {a.title} (published {a.published_at}, "
             f"sentiment={(a.payload or {}).get('sentiment_score')}, event={(a.payload or {}).get('event_type')})"

@@ -7,15 +7,18 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, union_all
 
 from app.container import Container
 from app.db import as_utc
 from app.models import (
     Alert,
+    AlertArchive,
     AlertTicker,
+    AlertTickerArchive,
     DailySummary,
     Decision,
+    DecisionArchive,
     ExitJournal,
     ExitJournalVote,
     ExitVerdict,
@@ -29,11 +32,12 @@ from app.models import (
     PositionArchive,
     PositionStatus,
     ProviderResponse,
+    ProviderResponseArchive,
     TickerStatus,
     TradeJournal,
 )
 from app.services.charges import CHARGE_FIELDS
-from app.services.intake import refresh_alert_status
+from app.services.intake import log_stock_status, refresh_alert_status
 
 
 def get_container(request: Request) -> Container:
@@ -50,15 +54,27 @@ public = APIRouter()
 router = APIRouter(dependencies=[Depends(require_api_key)])
 
 
-def _row(obj: Any) -> dict[str, Any]:
-    out = {}
-    for col in obj.__table__.columns:
-        v = getattr(obj, col.name)
+def _plain(values: Any) -> dict[str, Any]:
+    out = dict(values)
+    for k, v in out.items():
         if isinstance(v, datetime):
-            v = as_utc(v).isoformat()
+            out[k] = as_utc(v).isoformat()
         elif isinstance(v, date):
-            v = v.isoformat()
-        out[col.name] = v
+            out[k] = v.isoformat()
+    return out
+
+
+def _row(obj: Any) -> dict[str, Any]:
+    return _plain({col.name: getattr(obj, col.name) for col in obj.__table__.columns})
+
+
+async def _decisions(s: Any, ids: list[int]) -> list[dict[str, Any]]:
+    """Decisions with every model's answer, from the working or the archive tables."""
+    out = []
+    for decisions, answers in ((Decision, ProviderResponse), (DecisionArchive, ProviderResponseArchive)):
+        for d in (await s.execute(select(decisions).where(decisions.id.in_(ids)))).scalars().all():
+            rows = (await s.execute(select(answers).where(answers.decision_id == d.id).order_by(answers.id))).scalars()
+            out.append({**_row(d), "provider_responses": [_row(r) for r in rows]})
     return out
 
 
@@ -79,6 +95,7 @@ async def health(c: Container = Depends(get_container)) -> dict[str, Any]:
     except Exception as exc:
         checks["redis"] = f"error: {type(exc).__name__}"
     checks["kite_connect_analysis"] = "ok" if await c.broker.health() else "unreachable"
+    checks["analysis_service"] = "ok" if await c.analysis.health() else "unreachable"
     checks["ai_voters"] = len(c.panel._voters)
     checks["dry_run"] = c.settings.dry_run
     checks["trading_flags"] = (await c.runtime.get()).to_dict()
@@ -86,6 +103,8 @@ async def health(c: Container = Depends(get_container)) -> dict[str, Any]:
     warnings = []
     if not c.calendar.has_holidays_for(year):
         warnings.append(f"no NSE holidays configured for {year} in {c.settings.holidays_file.name}")
+    if checks["analysis_service"] != "ok":
+        warnings.append("analysis-service is not answering: no stock can be evaluated")
     if not c.panel.providers:
         warnings.append("no AI provider has an API key")
     checks["warnings"] = warnings
@@ -133,47 +152,48 @@ async def list_alerts(
     offset: int = Query(0, ge=0),
     c: Container = Depends(get_container),
 ) -> dict[str, Any]:
-    q = select(Alert)
-    if status:
-        q = q.where(Alert.status == status.upper())
-    if order_placed is not None:
-        q = q.where(Alert.order_placed == order_placed)
-    if symbol:
-        q = q.where(Alert.id.in_(select(AlertTicker.alert_id).where(AlertTicker.symbol == symbol.upper())))
-    if day:
-        start = c.calendar.at(day, datetime.min.time())
-        q = q.where(Alert.received_at >= start, Alert.received_at < start + timedelta(days=1))
+    start = c.calendar.at(day, datetime.min.time()) if day else None
+
+    def matching(alerts, tickers):
+        """The working or the archive tables, with the same filters."""
+        q = select(*[alerts.__table__.c[col.name] for col in Alert.__table__.columns if col.name != "payload"])
+        if status:
+            q = q.where(alerts.status == status.upper())
+        if order_placed is not None:
+            q = q.where(alerts.order_placed == order_placed)
+        if symbol:
+            q = q.where(alerts.id.in_(select(tickers.alert_id).where(tickers.symbol == symbol.upper())))
+        if start:
+            q = q.where(alerts.received_at >= start, alerts.received_at < start + timedelta(days=1))
+        return q
+
+    both = union_all(matching(Alert, AlertTicker), matching(AlertArchive, AlertTickerArchive)).subquery()
     async with c.sessionmaker() as s:
-        total = await s.scalar(select(func.count()).select_from(q.subquery()))
-        alerts = (await s.execute(q.order_by(Alert.id.desc()).limit(limit).offset(offset))).scalars().all()
-        tickers = (await s.execute(select(AlertTicker).where(AlertTicker.alert_id.in_([a.id for a in alerts])))).scalars().all()
+        total = await s.scalar(select(func.count()).select_from(both))
+        page = (await s.execute(select(both).order_by(both.c.id.desc()).limit(limit).offset(offset))).mappings().all()
+        ids = [a["id"] for a in page]
+        tickers = []
+        for model in (AlertTicker, AlertTickerArchive):
+            tickers += (await s.execute(select(model).where(model.alert_id.in_(ids)))).scalars()
     by_alert: dict[int, list[dict[str, Any]]] = {}
     for t in tickers:
         by_alert.setdefault(t.alert_id, []).append(_row(t))
     items = []
-    for a in alerts:
-        d = _row(a)
-        d.pop("payload", None)
-        d["ticker_statuses"] = by_alert.get(a.id, [])
-        items.append(d)
+    for a in page:
+        items.append({**_plain(a), "ticker_statuses": by_alert.get(a["id"], [])})
     return {"total": total, "items": items}
 
 
 @router.get("/alerts/{alert_id}", tags=["alerts"])
 async def get_alert(alert_id: int, c: Container = Depends(get_container)) -> dict[str, Any]:
     async with c.sessionmaker() as s:
-        a = await s.get(Alert, alert_id)
-        if not a:
+        a, ticker_model = await s.get(Alert, alert_id), AlertTicker
+        if a is None:
+            a, ticker_model = await s.get(AlertArchive, alert_id), AlertTickerArchive
+        if a is None:
             raise HTTPException(404, "alert not found")
-        tickers = (await s.execute(select(AlertTicker).where(AlertTicker.alert_id == alert_id))).scalars().all()
-        decision_ids = [t.decision_id for t in tickers if t.decision_id]
-        decisions = []
-        for d in (await s.execute(select(Decision).where(Decision.id.in_(decision_ids)))).scalars():
-            dd = _row(d)
-            dd["provider_responses"] = [
-                _row(r) for r in (await s.execute(select(ProviderResponse).where(ProviderResponse.decision_id == d.id))).scalars()
-            ]
-            decisions.append(dd)
+        tickers = (await s.execute(select(ticker_model).where(ticker_model.alert_id == alert_id))).scalars().all()
+        decisions = await _decisions(s, [t.decision_id for t in tickers if t.decision_id])
     return {**_row(a), "tickers": [_row(t) for t in tickers], "decisions": decisions}
 
 
@@ -200,6 +220,7 @@ async def reprocess_alert(alert_id: int, c: Container = Depends(get_container)) 
             t.deferred = t.deferred or not in_window
             t.retry_count, t.status_reason, t.updated_at = 0, "MANUAL_REPROCESS", now
         await refresh_alert_status(s, [alert_id])
+        await log_stock_status(s, [t for t in tickers if t.status_reason == "MANUAL_REPROCESS"])
     c.evaluator.kick()
     return {
         "queued": queued,
@@ -222,11 +243,10 @@ async def evaluate_payload(payload: dict[str, Any], c: Container = Depends(get_c
 @router.get("/decisions/{decision_id}", tags=["decisions"])
 async def get_decision(decision_id: int, c: Container = Depends(get_container)) -> dict[str, Any]:
     async with c.sessionmaker() as s:
-        d = await s.get(Decision, decision_id)
-        if not d:
-            raise HTTPException(404, "decision not found")
-        responses = (await s.execute(select(ProviderResponse).where(ProviderResponse.decision_id == decision_id))).scalars().all()
-    return {**_row(d), "provider_responses": [_row(r) for r in responses]}
+        found = await _decisions(s, [decision_id])
+    if not found:
+        raise HTTPException(404, "decision not found")
+    return found[0]
 
 
 @router.get("/positions", tags=["positions"])
@@ -235,13 +255,16 @@ async def list_positions(
     limit: int = Query(100, ge=1, le=500),
     c: Container = Depends(get_container),
 ) -> list[dict[str, Any]]:
-    q = select(Position)
-    if status and status.upper() == "ACTIVE":
-        q = q.where(Position.status.in_(PositionStatus.ACTIVE))
-    elif status:
-        q = q.where(Position.status == status.upper())
+    rows: list[Any] = []
     async with c.sessionmaker() as s:
-        return [_row(p) for p in (await s.execute(q.order_by(Position.id.desc()).limit(limit))).scalars()]
+        for model in (Position, PositionArchive):
+            q = select(model)
+            if status and status.upper() == "ACTIVE":
+                q = q.where(model.status.in_(PositionStatus.ACTIVE))
+            elif status:
+                q = q.where(model.status == status.upper())
+            rows += (await s.execute(q.order_by(model.id.desc()).limit(limit))).scalars()
+    return [_row(p) for p in sorted(rows, key=lambda p: p.id, reverse=True)[:limit]]
 
 
 @router.get("/positions/{position_id}", tags=["positions"])

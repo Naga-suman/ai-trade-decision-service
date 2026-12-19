@@ -79,7 +79,7 @@ async def test_risk_rejection_keeps_all_checks_and_is_scored_as_missed_profit(co
     assert "REWARD_RISK_TOO_LOW was 0.83, needed >= 1.5" in row.explanation
     assert row.quantity is None and row.proposed_side == "BUY"
 
-    broker.day_candles["INFY"] = day_path(MONDAY, [(1003, 999, 1002), (1006, 1001, 1005)])
+    container.analysis.day_candles["INFY"] = day_path(MONDAY, [(1003, 999, 1002), (1006, 1001, 1005)])
     clock.set(MON_15_31_IST)
     await container.journal.run()
     (row,) = await journal(container)
@@ -95,7 +95,7 @@ async def test_no_majority_keeps_the_proposal_and_scores_each_model(container, p
     assert (row.proposed_side, row.stop_loss, row.target) == ("BUY", 994, 1015)
     assert "Proposed BUY SL 994.0 / target 1015.0" in row.explanation
 
-    broker.day_candles["INFY"] = day_path(MONDAY, [(1000, 993, 995)])
+    container.analysis.day_candles["INFY"] = day_path(MONDAY, [(1000, 993, 995)])
     clock.set(MON_15_31_IST)
     await container.journal.run()
     (row,) = await journal(container)
@@ -119,7 +119,7 @@ async def test_gate_and_filter_rejections_are_journaled_and_scored(container, pa
     low = await evaluate(container, panel, [buy()] * 3, article_id=2, tickers=["TCS"], is_breaking=False)
     assert (low.outcome, low.stage, low.reason_code, low.symbol) == ("IGNORED", "FILTER", "LOW_URGENCY", "TCS")
 
-    broker.day_candles["INFY"] = day_path(MONDAY, [(1015, 1000, 1015)])  # +1.5%: a big move was missed
+    container.analysis.day_candles["INFY"] = day_path(MONDAY, [(1015, 1000, 1015)])  # +1.5%: a big move was missed
     clock.set(MON_15_31_IST)
     await container.journal.run()
     gate, low = await journal(container)
@@ -144,7 +144,7 @@ async def test_scoring_waits_for_the_close_and_gives_up_without_candles(containe
     await evaluate(container, panel, [no_trade()] * 3)
     clock.set(MON_14_00_IST)
     assert (await container.journal.run())["waiting"] == 1
-    broker.fail = {"candles"}
+    container.analysis.fail = {"candles"}
     clock.set(MON_15_31_IST)
     for _ in range(settings.journal_outcome_max_attempts):
         await container.journal.run()
@@ -169,8 +169,8 @@ def test_replay_counts_stop_first_when_both_levels_are_in_one_candle():
 async def test_analysis_endpoints(container, panel, broker, clock):
     await evaluate(container, panel, [buy(stop_loss=994, target=1005)] * 3, article_id=1)  # rejected: R:R
     await evaluate(container, panel, [buy(), no_trade(), no_trade()], article_id=2, tickers=["TCS"])  # no majority
-    broker.day_candles["INFY"] = day_path(MONDAY, [(1006, 1001, 1005)])  # target first
-    broker.day_candles["TCS"] = day_path(MONDAY, [(1000, 993, 995)])  # stop first
+    container.analysis.day_candles["INFY"] = day_path(MONDAY, [(1006, 1001, 1005)])  # target first
+    container.analysis.day_candles["TCS"] = day_path(MONDAY, [(1000, 993, 995)])  # stop first
     clock.set(MON_15_31_IST)
     await container.journal.run()
 

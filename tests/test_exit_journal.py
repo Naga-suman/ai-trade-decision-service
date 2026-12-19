@@ -32,7 +32,7 @@ def rules(row):
 
 
 async def score(c, broker, clock, path):
-    broker.day_candles["INFY"] = day_path(MONDAY, path)
+    c.analysis.day_candles["INFY"] = day_path(MONDAY, path)
     clock.set(MON_15_31_IST)
     await c.journal.run()
     return await exits(c)
@@ -130,9 +130,9 @@ async def test_ai_exit_before_a_fall_is_a_good_exit(container, panel, broker, cl
 
 async def test_data_holds_and_manual_close_are_journaled(container, panel, broker):
     pos = await open_paper_position(container, panel)
-    broker.fail = {"scan"}
+    container.analysis.fail = {"scan_15m"}
     await container.exits.run()
-    broker.fail = set()
+    container.analysis.fail = set()
     await container.exits.close_now(pos.id)
     data, manual = await exits(container)
     assert (data.trigger, data.action, data.reason_code, data.votes_total) == ("DATA", "HOLD", "INDICATORS_UNAVAILABLE", 0)

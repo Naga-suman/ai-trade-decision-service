@@ -45,8 +45,8 @@ class Backfiller:
         async with self.sessionmaker() as s:
             row = await s.get(ConsumerState, STATE_KEY)
         if row:
-            return datetime.fromisoformat(row.value) - timedelta(minutes=self.s.backfill_overlap_minutes)
-        return self.clock.now() - timedelta(hours=self.s.backfill_initial_hours)
+            return datetime.fromisoformat(row.value) - timedelta(minutes=self.s.alert_backfill_overlap_minutes)
+        return self.clock.now() - timedelta(hours=self.s.alert_backfill_initial_hours)
 
     async def run(self) -> dict[str, int]:
         since = await self._since()
@@ -61,7 +61,7 @@ class Backfiller:
             if ingested:
                 ts = datetime.fromisoformat(str(ingested).replace("Z", "+00:00"))
                 newest = ts if newest is None or ts > newest else newest
-            payload = article_to_alert_payload(art, self.s.backfill_sentiment_threshold)
+            payload = article_to_alert_payload(art, self.s.alert_sentiment_threshold)
             if payload and await self.intake.store(payload, source="BACKFILL"):
                 added += 1
         if newest:

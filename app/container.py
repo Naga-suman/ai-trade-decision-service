@@ -11,7 +11,8 @@ from app.ai.consensus import ConsensusRules, MajorityEntryConsensus, MajorityExi
 from app.ai.registry import AIPanel, build_providers
 from app.config import Settings
 from app.db import create_engine, create_sessionmaker
-from app.gateways.kite import BrokerGateway, KiteAnalysisGateway
+from app.gateways.analysis import AnalysisGateway, AnalysisServiceClient
+from app.gateways.kite import BrokerGateway, KiteGateway
 from app.gateways.news import NewsSignalsClient
 from app.market_calendar import Clock, MarketCalendar
 from app.services.archive import Archiver
@@ -37,6 +38,7 @@ class Container:
     clock: Clock
     calendar: MarketCalendar
     broker: BrokerGateway
+    analysis: AnalysisGateway
     news: NewsSignalsClient
     panel: AIPanel
     notifier: Notifier
@@ -54,7 +56,7 @@ class Container:
 
     async def aclose(self) -> None:
         await self.panel.aclose()
-        for client in (self.broker, self.news):
+        for client in (self.broker, self.analysis, self.news):
             closer = getattr(client, "aclose", None)
             if closer:
                 await closer()
@@ -67,6 +69,7 @@ def build_container(
     *,
     clock: Clock | None = None,
     broker: BrokerGateway | None = None,
+    analysis: AnalysisGateway | None = None,
     panel: AIPanel | None = None,
     redis: aioredis.Redis | None = None,
     news: NewsSignalsClient | None = None,
@@ -78,11 +81,19 @@ def build_container(
     sm = create_sessionmaker(engine)
     clock = clock or Clock()
     calendar = calendar or MarketCalendar(settings)
-    redis = redis or aioredis.from_url(settings.redis_url, decode_responses=True)
-    broker = broker or KiteAnalysisGateway(
-        settings.kite_base_url, settings.kite_api_key, settings.exchange, settings.kite_timeout_seconds
+    # The listener waits stream_block_ms for news, so a read must be allowed to take longer than that
+    # (redis-py gives up after 5 seconds by default).
+    redis = redis or aioredis.from_url(
+        settings.redis_url, decode_responses=True, socket_timeout=settings.stream_block_ms / 1000 + 10
     )
-    news = news or NewsSignalsClient(settings.news_signals_base_url)
+    broker = broker or KiteGateway(
+        settings.kite_api_url.rstrip("/") + "/api/v1",
+        settings.service_api_key,
+        settings.exchange,
+        settings.kite_timeout_seconds,
+    )
+    analysis = analysis or AnalysisServiceClient(settings)
+    news = news or NewsSignalsClient(settings.news_api_url)
     panel = panel or AIPanel(
         build_providers(settings.provider_specs(), settings.ai_timeout_seconds),
         timeout=settings.ai_timeout_seconds,
@@ -103,7 +114,7 @@ def build_container(
     intake = AlertIntake(sm, calendar, clock)
     executor = Executor(settings, sm, broker, notifier, clock)
     charges = ChargesRecorder(settings, engine, sm, broker, calendar, clock)
-    journal = JournalRecorder(settings, engine, sm, broker, calendar, clock)
+    journal = JournalRecorder(settings, engine, sm, analysis, calendar, clock)
     evaluator = EntryEvaluator(
         settings=settings,
         engine=engine,
@@ -111,6 +122,7 @@ def build_container(
         calendar=calendar,
         clock=clock,
         broker=broker,
+        analysis=analysis,
         panel=panel,
         strategy=MajorityEntryConsensus(rules),
         runtime=runtime,
@@ -126,6 +138,7 @@ def build_container(
         calendar=calendar,
         clock=clock,
         broker=broker,
+        analysis=analysis,
         panel=panel,
         strategy=MajorityExitConsensus(rules),
         executor=executor,
@@ -140,6 +153,7 @@ def build_container(
         clock=clock,
         calendar=calendar,
         broker=broker,
+        analysis=analysis,
         news=news,
         panel=panel,
         notifier=notifier,
@@ -149,7 +163,14 @@ def build_container(
         evaluator=evaluator,
         exits=exits,
         pre_open=PreOpenPreparer(
-            settings=settings, engine=engine, sessionmaker=sm, calendar=calendar, clock=clock, broker=broker, panel=panel
+            settings=settings,
+            engine=engine,
+            sessionmaker=sm,
+            calendar=calendar,
+            clock=clock,
+            broker=broker,
+            analysis=analysis,
+            panel=panel,
         ),
         archiver=Archiver(settings, engine, sm, clock, redis),
         listener=StreamListener(settings, redis, intake, evaluator.kick),

@@ -48,6 +48,8 @@ class RiskInput:
     min_reward_risk: float
     min_sl_atr: float
     max_sl_atr: float
+    analysis_agreement: float | None = None  # share of analysis signals pointing the trade's way
+    min_analysis_agreement: float = 0.0  # 0 = rule off
 
 
 @dataclass
@@ -94,6 +96,11 @@ def check_trade(r: RiskInput, budget: Budget) -> RiskResult:
                 multiple = round(risk / r.atr, 2)
                 add("STOP_LOSS_TOO_TIGHT_FOR_ATR", risk >= r.min_sl_atr * r.atr, multiple, f">= {r.min_sl_atr} x ATR")
                 add("STOP_LOSS_TOO_WIDE_FOR_ATR", risk <= r.max_sl_atr * r.atr, multiple, f"<= {r.max_sl_atr} x ATR")
+    if r.min_analysis_agreement > 0:
+        agree = r.analysis_agreement
+        add(
+            "ANALYSIS_DISAGREES", agree is not None and agree >= r.min_analysis_agreement, agree, f">= {r.min_analysis_agreement}"
+        )
     has_funds = budget.available_funds >= r.ltp
     add("INSUFFICIENT_FUNDS", has_funds, round(budget.available_funds, 2), f">= ltp {r.ltp}")
     qty = math.floor(budget.per_trade / r.ltp) if r.ltp > 0 else 0

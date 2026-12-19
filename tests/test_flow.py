@@ -152,7 +152,7 @@ async def test_money_out_rejects_and_notifies_once(container, panel, broker):
 
 
 async def test_indicators_required_retry_then_give_up(container, panel, broker, clock, settings):
-    broker.fail = {"scan"}
+    container.analysis.fail = {"scan_15m"}
     panel.answers = [buy(), buy(), buy()]
     aid = await container.intake.store(alert(16), source="STREAM")
     await container.evaluator.dispatch()
@@ -296,7 +296,7 @@ async def test_ai_exit_and_tighten(container, panel, broker):
 
 async def test_intraday_square_off_and_hold_without_indicators(container, panel, broker, clock):
     pos = await open_paper_position(container, panel)
-    broker.fail = {"scan"}
+    container.analysis.fail = {"scan_15m"}
     panel.answers = [{"action": "EXIT", "confidence": 0.9}] * 3
     await container.exits.run()
     assert (await get(container, Position, pos.id)).status == PositionStatus.OPEN  # no indicators -> no AI exit

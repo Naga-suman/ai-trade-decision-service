@@ -4,7 +4,7 @@ The dispatcher claims every waiting alert-ticker whose `eligible_at` has come
 (live alerts: immediately; deferred ones: at the 09:20 run; data retries: a few
 minutes later), groups them per stock, and evaluates each stock once:
 
-    filters -> kite indicators (required) -> AI panel (parallel) -> consensus
+    filters -> quote + analysis-service (parallel, required) -> AI panel (parallel) -> consensus
     -> product choice -> risk rules + money -> order -> statuses
 
 Outside the entry window the dispatcher only rolls overdue work forward to the
@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 from collections import defaultdict
+from collections.abc import Coroutine
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -24,11 +25,13 @@ from typing import Any
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.activity import activity_context, new_evaluation_id
 from app.ai.consensus import EntryStrategy, decide_product
 from app.ai.prompts import render
 from app.ai.registry import AIPanel
 from app.config import Settings
 from app.db import as_utc
+from app.gateways.analysis import AnalysisGateway, together
 from app.gateways.kite import BrokerGateway, GatewayError, available_funds
 from app.indicators.snapshot import MarketSnapshot, build_snapshot
 from app.market_calendar import Clock, MarketCalendar
@@ -38,7 +41,7 @@ from app.schemas import AIEntryVerdict
 from app.services.charges import ChargesRecorder
 from app.services.decisions import save_decision, update_decision
 from app.services.execution import Executor
-from app.services.intake import refresh_alert_status
+from app.services.intake import log_stock_status, refresh_alert_status
 from app.services.journal import EvalContext, JournalRecorder
 from app.services.locks import job_lock
 from app.services.notifications import NotificationKind, Notifier
@@ -78,6 +81,7 @@ class EntryEvaluator:
         calendar: MarketCalendar,
         clock: Clock,
         broker: BrokerGateway,
+        analysis: AnalysisGateway,
         panel: AIPanel,
         strategy: EntryStrategy,
         runtime: RuntimeSettings,
@@ -94,6 +98,7 @@ class EntryEvaluator:
         self.calendar = calendar
         self.clock = clock
         self.broker = broker
+        self.analysis = analysis
         self.panel = panel
         self.strategy = strategy
         self.runtime = runtime
@@ -142,6 +147,7 @@ class EntryEvaluator:
                 t.status, t.eligible_at, t.updated_at = TickerStatus.PENDING, now, now
                 t.status_reason = "RECOVERED_AFTER_RESTART"
             await refresh_alert_status(s, [t.alert_id for t in rows])
+            await log_stock_status(s, rows)
         if rows:
             log.warning("re-queued %d ticker(s) left EVALUATING by a previous run", len(rows))
         return len(rows)
@@ -167,6 +173,7 @@ class EntryEvaluator:
                 t.status, t.eligible_at, t.deferred, t.updated_at = TickerStatus.DEFERRED, next_run, True, now
                 t.status_reason = "ENTRY_WINDOW_CLOSED"
             await refresh_alert_status(s, [t.alert_id for t in rows])
+            await log_stock_status(s, rows)
         if rows:
             log.info("rolled %d waiting ticker(s) to the next deferred run at %s", len(rows), next_run)
         return len(rows)
@@ -191,18 +198,20 @@ class EntryEvaluator:
                 t.status, t.updated_at = TickerStatus.EVALUATING, now
                 groups[t.symbol].append(Item(t, a))
             await refresh_alert_status(s, [a.id for _, a in rows])
+            await log_stock_status(s, [t for t, _ in rows])
         # most urgent stock first
         return dict(sorted(groups.items(), key=lambda kv: -max((i.alert.urgency_score or 0) for i in kv[1])))
 
     async def _guarded(self, symbol: str, items: list[Item]) -> None:
         async with self._sem:
-            try:
-                await self.evaluate(symbol, items)
-            except RetryLater as exc:
-                await self._retry(items, str(exc))
-            except Exception as exc:
-                log.exception("evaluation of %s crashed", symbol)
-                await self._retry(items, f"ERROR: {type(exc).__name__}: {exc}"[:300])
+            with activity_context(evaluation_id=new_evaluation_id(), kind="ENTRY"):
+                try:
+                    await self.evaluate(symbol, items)
+                except RetryLater as exc:
+                    await self._retry(items, str(exc))
+                except Exception as exc:
+                    log.exception("evaluation of %s crashed", symbol)
+                    await self._retry(items, f"ERROR: {type(exc).__name__}: {exc}"[:300])
 
     # ------------------------------------------------------------------ status helpers
     async def _finish(
@@ -222,10 +231,12 @@ class EntryEvaluator:
             ctx.decision_id = decision_id if decision_id is not None else ctx.decision_id
             ctx.position_id = position_id if position_id is not None else ctx.position_id
             await self.journal.record(ctx, _OUTCOME_OF.get(status, status), reason, stage=stage)
+        changed: list[AlertTicker] = []
         now = self.clock.now()
         async with self.sessionmaker() as s, s.begin():
             for it in items:
                 t = await s.get(AlertTicker, it.ticker.id)
+                changed.append(t)
                 t.status, t.status_reason, t.updated_at = status, reason, now
                 t.eligible_at = None
                 if decision_id is not None:
@@ -233,14 +244,17 @@ class EntryEvaluator:
                 if position_id is not None:
                     t.position_id = position_id
             await refresh_alert_status(s, [it.alert.id for it in items])
+            await log_stock_status(s, changed)
 
     async def _retry(self, items: list[Item], reason: str) -> None:
         now = self.clock.now()
+        changed: list[AlertTicker] = []
         exhausted: list[Item] = []
         async with self.sessionmaker() as s, s.begin():
             for it in items:
                 t = await s.get(AlertTicker, it.ticker.id)
                 t.retry_count = (t.retry_count or 0) + 1
+                changed.append(t)
                 t.status, t.status_reason, t.updated_at = TickerStatus.DATA_UNAVAILABLE, reason[:500], now
                 if t.retry_count >= self.s.max_data_retries:
                     t.eligible_at = None  # final
@@ -248,6 +262,7 @@ class EntryEvaluator:
                 else:
                     t.eligible_at = now + timedelta(minutes=self.s.data_retry_minutes)
             await refresh_alert_status(s, [it.alert.id for it in items])
+            await log_stock_status(s, changed)
         if exhausted and self.journal is not None:
             stage = "AI" if reason.startswith("AI_") else "RISK" if reason.startswith("FUNDS_") else "DATA"
             ctx = EvalContext(exhausted[0].ticker.symbol, exhausted, deferred=any(i.ticker.deferred for i in exhausted))
@@ -384,6 +399,8 @@ class EntryEvaluator:
                 min_reward_risk=self.s.min_reward_risk,
                 min_sl_atr=self.s.min_sl_atr_multiple,
                 max_sl_atr=self.s.max_sl_atr_multiple,
+                analysis_agreement=snapshot.agreement(consensus.action, product),
+                min_analysis_agreement=self.s.min_analysis_agreement,
             ),
             budget,
         )
@@ -436,21 +453,21 @@ class EntryEvaluator:
 
     # ------------------------------------------------------------------ pieces
     async def market_snapshot(self, symbol: str) -> MarketSnapshot:
-        """Indicators are mandatory: no AI call and no order without them."""
-        intraday, daily, quote = await asyncio.gather(
-            self.broker.scan(symbol, "15minute", self.s.intraday_scan_days),
-            self.broker.scan(symbol, "day", self.s.daily_scan_days),
-            self.broker.quote(symbol),
-            return_exceptions=True,
+        """The quote and every analysis call run at the same time. Both are mandatory: no AI
+        call and no order without them. The first failure cancels the rest."""
+
+        async def need(work: Coroutine[Any, Any, Any], label: str) -> Any:
+            try:
+                return await work
+            except GatewayError as exc:
+                raise RetryLater(f"{label}: {exc}") from exc
+
+        now = self.calendar.local(self.clock.now())
+        quote, analysis = await together(
+            need(self.broker.quote(symbol), "QUOTE_UNAVAILABLE"),
+            need(self.analysis.analyze_stock(symbol, now), "INDICATORS_UNAVAILABLE"),
         )
-        if isinstance(quote, BaseException):
-            raise RetryLater(f"QUOTE_UNAVAILABLE: {quote}")
-        if isinstance(intraday, BaseException):
-            raise RetryLater(f"INDICATORS_UNAVAILABLE: {intraday}")
-        if isinstance(daily, BaseException):
-            log.warning("daily scan for %s failed (%s); continuing with intraday indicators", symbol, daily)
-            daily = None
-        return build_snapshot(symbol, quote, intraday, daily)
+        return build_snapshot(symbol, quote, analysis)
 
     async def _filter(self, symbol: str, items: list[Item], ctx: EvalContext | None = None) -> list[Item]:
         keep: list[Item] = []

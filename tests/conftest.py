@@ -16,6 +16,7 @@ from app.ai.base import Vote, Voter
 from app.config import Settings
 from app.container import build_container
 from app.db import create_engine
+from app.gateways.analysis import ENTRY_CALLS, StockAnalysis
 from app.gateways.kite import GatewayError
 from app.market_calendar import Clock, MarketCalendar
 from app.models import Base
@@ -87,15 +88,10 @@ class FakeBroker:
         self.broker_holdings: list[dict[str, Any]] = []
         self.order_book: list[dict[str, Any]] = []
         self.charge_requests: list[list[dict[str, Any]]] = []
-        self.day_candles: dict[str, list[dict[str, Any]]] = {}  # symbol -> candles returned by candles()
 
     def _maybe_fail(self, name: str) -> None:
         if name in self.fail:
             raise GatewayError(f"{name} down")
-
-    async def scan(self, symbol, interval, days, include_candles=True):
-        self._maybe_fail("scan")
-        return scan()
 
     async def quote(self, symbol):
         self._maybe_fail("quote")
@@ -145,12 +141,56 @@ class FakeBroker:
             for o in orders
         ]
 
+    async def health(self):
+        return True
+
+
+def signals(up: int = 6, down: int = 2) -> dict[str, Any]:
+    """An analysis-service /analyze answer: the checklist leans ``up`` against ``down``, SuperTrend is up."""
+    votes = {"up": [f"u{i}" for i in range(up - 1)], "down": [f"d{i}" for i in range(down)], "neutral": []}
+    support = {"support": [{"low": 990.123456, "high": 992.0, "touches": 3}], "resistance": [], "inside": False}
+    return {
+        "results": {
+            "technical_checklist": {"output": {"votes": votes, "5_support_resistance": support}, "error": None},
+            "supertrend": {"output": {"value": 991.0, "direction": 1, "flipped": False}, "error": None},
+            "keltner_channels": {"output": None, "error": "ValueError: needs at least 22 bars"},
+        }
+    }
+
+
+class FakeAnalysis:
+    """Stands in for analysis-service. ``fail``: call names that fail ("candles" for raw candles)."""
+
+    def __init__(self) -> None:
+        self.fail: set[str] = set()
+        self.requests: list[tuple[str, tuple[str, ...]]] = []
+        self.answers: dict[str, dict[str, Any]] = {
+            "scan_15m": scan(),
+            "scan_day": scan(),
+            "signals_15m": signals(),
+            "signals_day": signals(),
+        }
+        self.day_candles: dict[str, list[dict[str, Any]]] = {}  # symbol -> candles returned by candles()
+
+    async def analyze_stock(self, symbol, now, calls=ENTRY_CALLS, required=("scan_15m", "signals_15m"), limit=None):
+        self.requests.append((symbol, calls))
+        out = StockAnalysis()
+        for name in calls:
+            if name in self.fail or name not in self.answers:
+                if name in required:
+                    raise GatewayError(f"{name} down")
+                out.unavailable[name] = "down"
+            else:
+                out.results[name] = self.answers[name]
+        return out
+
     async def candles(self, symbol, interval, day):
-        self._maybe_fail("candles")
+        if "candles" in self.fail:
+            raise GatewayError("candles down")
         return self.day_candles.get(symbol) or day_path(day, [])
 
     async def health(self):
-        return True
+        return "health" not in self.fail
 
 
 def day_path(day, path, start="10:00", flat=1000.0):
@@ -273,12 +313,17 @@ def broker() -> FakeBroker:
 
 
 @pytest.fixture
+def analysis() -> FakeAnalysis:
+    return FakeAnalysis()
+
+
+@pytest.fixture
 def panel() -> FakePanel:
     return FakePanel()
 
 
 @pytest_asyncio.fixture
-async def container(settings, clock, broker, panel):
+async def container(settings, clock, broker, analysis, panel):
     engine = create_engine(settings)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -286,6 +331,7 @@ async def container(settings, clock, broker, panel):
         settings,
         clock=clock,
         broker=broker,
+        analysis=analysis,
         panel=panel,
         engine=engine,
         redis=fakeredis.aioredis.FakeRedis(decode_responses=True),

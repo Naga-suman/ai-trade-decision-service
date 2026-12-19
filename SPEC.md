@@ -4,7 +4,7 @@
 >
 > Changes in v2: every alert is stored and given a status. Alerts that arrive outside market hours are
 > deferred and re-analysed at market open. Delivery moved from Redis Pub/Sub to Redis Streams so that no alert
-> is lost. Every order, entry or exit, is checked against fresh kite indicators. A daily job deletes records
+> is lost. Every order, entry or exit, is checked against fresh indicators. A daily job deletes records
 > older than 7 days.
 
 ## 1. Purpose
@@ -15,7 +15,7 @@ alert is evaluated straight away. Outside market hours it is saved as `DEFERRED`
 market data at the next market open.
 
 Evaluating an alert means three things:
-- fetch indicators and market context from `kite-connect-analysis`
+- fetch indicators and market context from `analysis-service` and the quote from `kite-connect-analysis`
 - ask OpenRouter, Gemini and Groq **in parallel**
 - combine their answers, apply hard risk rules, then place the order through `kite-connect-analysis`
 
@@ -29,7 +29,7 @@ The service **never talks to Zerodha directly**. All broker access goes through 
 ```
 news-signals ──XADD news:trading_signals:stream──▶ Redis Stream ──consumer group "ai-decision"──▶ ai-trade-decision-service
              └─PUBLISH news:trading_signals (kept for other listeners / UI)                         │
-                                                                                                  ├─ kite /analysis/scan-by-symbol (indicators)
+                                                                                                  ├─ analysis-service (all technical analysis)
                                                                                                   ├─ kite /market/quote, /portfolio/positions
                                                                                                   ├─ kite /orders/place
                                                                                                   └─ OpenRouter ║ Gemini ║ Groq (parallel)
@@ -78,7 +78,7 @@ An alert can name several tickers, so status is tracked **per ticker** (`alert_t
 | `IGNORED` | filtered out by a rule: `DUPLICATE_CLUSTER`, `LOW_URGENCY`, `STALE`, `NO_NEW_ENTRY_WINDOW`, `UNKNOWN_SYMBOL`, `MERGED` (folded into another alert for the same stock) |
 | `NO_TRADE` | the AI consensus said don't trade, or the news was judged invalid |
 | `REJECTED_RISK` | the AIs agreed on a trade but a risk rule blocked it (the reason is stored) |
-| `DATA_UNAVAILABLE` | kite scan or quote failed after retries; retried automatically up to `MAX_DATA_RETRIES` |
+| `DATA_UNAVAILABLE` | analysis or quote failed after retries; retried automatically up to `MAX_DATA_RETRIES` |
 | `DRY_RUN` | would have placed an order, but `DRY_RUN=true` |
 | `ORDER_PLACED` | order accepted by kite; `order_id` and `position_id` stored |
 | `ORDER_FAILED` | kite rejected the order (the error is stored) |
@@ -105,21 +105,20 @@ An alert with **no tickers** is still stored, with status `COMPLETED` and outcom
 
 1. **Dedupe**. If the same `cluster_id` already reached a decision for this ticker within `CLUSTER_DEDUP_HOURS`,
    set `IGNORED/DUPLICATE_CLUSTER`. If `urgency_score < MIN_URGENCY` and the alert is not breaking, set `IGNORED/LOW_URGENCY`.
-2. **Indicators are required**: fetch these in parallel from kite-connect-analysis.
-   - `scan-by-symbol` with `interval=15minute` over the last 5 days (intraday indicators and patterns)
-   - `scan-by-symbol` with `interval=day` over the last 180 days (trend)
-   - `quote`
-   - `positions`
-   If either scan or the quote fails, set `DATA_UNAVAILABLE`. **No AI call is made and no order is placed without
-   indicators.** A job retries it every 3 min, up to `MAX_DATA_RETRIES`.
-3. **Indicator snapshot**: kite's indicators are SMA/EMA, RSI, MACD, Stochastic, ATR, Bollinger, VWAP and OBV, plus
+2. **Analysis is required**: fetch these at the same time.
+   - from analysis-service: scans and signals on 15-minute and daily candles, intraday levels, relative strength,
+     futures open interest, and the market's Dow Theory and breadth (see README, "Analysis")
+   - `quote` from kite-connect-analysis
+   If the quote, the 15-minute scan or the 15-minute signals fail, or the candles are old, set `DATA_UNAVAILABLE`.
+   **No AI call is made and no order is placed without them.** A job retries it every 3 min, up to `MAX_DATA_RETRIES`.
+3. **Indicator snapshot**: the scan's indicators are SMA/EMA, RSI, MACD, Stochastic, ATR, Bollinger, VWAP and OBV, plus
    its candlestick, chart and harmonic patterns. Values derived locally (`indicators/derived.py`) are:
    - % distance from VWAP and from EMA20
    - gap % versus the previous close
    - volume versus the 20-day average
    - ATR %
    The snapshot is saved on the decision.
-4. **Prompt** `prompts/entry_v1.md` contains the news, the indicator snapshot, the quote, and how old the news is.
+4. **Prompt** `prompts/entry_v2.md` contains the news, the indicator snapshot with the analysis summary, the quote, and how old the news is.
    The reply is **JSON only**, `AIEntryVerdict`:
    ```json
    {"news_valid": true, "news_relevant_to_symbol": true, "already_priced_in": false,
@@ -138,6 +137,7 @@ An alert with **no tickers** is still stored, with status `COMPLETED` and outcom
    - No existing position in the symbol, and fewer than `MAX_OPEN_POSITIONS` open.
    - Daily loss stays above `-MAX_DAILY_LOSS`.
    - SL is on the correct side, SL distance is within 0.5–3×ATR, and reward:risk ≥ 1.5.
+   - At least half of the directional analysis signals point the trade's way (`ANALYSIS_DISAGREES`).
    - The **service** calculates quantity:
      `qty = floor(min(RISK_PER_TRADE_RUPEES / |entry−SL|, MAX_POSITION_VALUE / LTP))`.
 8. **Execute**: MARKET order with `tag="aitd-<decision_id>"`. Before sending, check that this decision has no
@@ -163,16 +163,16 @@ Deferred alerts are **re-analysed from scratch with fresh data**. The analysis f
 
 The job is guarded by a Postgres advisory lock. For each OPEN `managed_positions` row:
 1. **Reconcile** with `/portfolio/positions`. If the broker already shows it flat, mark it `CLOSED_EXTERNAL`.
-2. **Always fetch fresh indicators** (15-minute scan) and the quote. Every exit order is checked against kite indicators.
+2. **Always fetch fresh indicators** (15-minute scan) and the quote. Every exit order is checked against indicators.
 3. **Hard exits** need no AI call:
    - SL crossed
    - target crossed
    - at or after 15:15 for MIS
    - open longer than 2× the horizon
 
-   These **still fetch indicators and record them**. If kite's scan fails, a hard exit goes ahead anyway, because
+   These **still fetch indicators and record them**. If the analysis fails, a hard exit goes ahead anyway, because
    getting out on a stop-loss must not wait for analytics. The failure is logged on the position.
-4. Otherwise the AI review runs in parallel (`prompts/exit_v1.md`, returning `AIExitVerdict` `HOLD|EXIT|TIGHTEN_SL`).
+4. Otherwise the AI review runs in parallel (`prompts/exit_v2.md`, returning `AIExitVerdict` `HOLD|EXIT|TIGHTEN_SL`).
    EXIT needs a majority. TIGHTEN_SL can only move the stop-loss toward profit. If indicators are unavailable,
    the result is HOLD and the position is retried in 3 minutes.
 5. **Exit order**: opposite side, same qty, MARKET. Record exit price, P&L, reason (SL/TARGET/TIME/AI_EXIT/MANUAL)

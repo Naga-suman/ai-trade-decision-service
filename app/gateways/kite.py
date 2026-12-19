@@ -1,4 +1,5 @@
-"""BrokerGateway: everything this service needs from kite-connect-analysis.
+"""BrokerGateway: quotes, account and orders from kite-connect-analysis.
+(Technical analysis comes from analysis-service: app/gateways/analysis.py.)
 
 Reads are retried on network errors / 5xx. Order placement is NEVER retried
 automatically (a retry could place the order twice); unknown outcomes are
@@ -9,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, timedelta
 from typing import Any, Protocol
 
 import httpx
@@ -25,7 +25,6 @@ class GatewayError(Exception):
 
 
 class BrokerGateway(Protocol):
-    async def scan(self, symbol: str, interval: str, days: int, include_candles: bool = True) -> dict[str, Any]: ...
     async def quote(self, symbol: str) -> dict[str, Any]: ...
     async def positions(self) -> list[dict[str, Any]]: ...
     async def holdings(self) -> list[dict[str, Any]]: ...
@@ -34,11 +33,10 @@ class BrokerGateway(Protocol):
     async def order_history(self, order_id: str) -> list[dict[str, Any]]: ...
     async def place_order(self, order: dict[str, Any]) -> str: ...
     async def order_charges(self, orders: list[dict[str, Any]]) -> list[dict[str, Any]]: ...
-    async def candles(self, symbol: str, interval: str, day: date) -> list[dict[str, Any]]: ...
     async def health(self) -> bool: ...
 
 
-class KiteAnalysisGateway:
+class KiteGateway:
     def __init__(
         self,
         base_url: str,
@@ -73,34 +71,6 @@ class KiteAnalysisGateway:
         raise GatewayError(f"GET {path} failed: {last}")
 
     # -- market data ---------------------------------------------------------------
-    async def scan(self, symbol: str, interval: str, days: int, include_candles: bool = True) -> dict[str, Any]:
-        today = date.today()
-        return await self._get(
-            "/analysis/scan-by-symbol",
-            {
-                "symbol": f"{self.exchange}:{symbol}",
-                "interval": interval,
-                "from_date": (today - timedelta(days=days)).isoformat(),
-                "to_date": today.isoformat(),
-                "include_candles": str(include_candles).lower(),
-            },
-        )
-
-    async def candles(self, symbol: str, interval: str, day: date) -> list[dict[str, Any]]:
-        """Raw candles up to and including `day` (a few days before it are included so the
-        analysis endpoint has enough history; callers keep the ones they need)."""
-        data = await self._get(
-            "/analysis/scan-by-symbol",
-            {
-                "symbol": f"{self.exchange}:{symbol}",
-                "interval": interval,
-                "from_date": (day - timedelta(days=5)).isoformat(),
-                "to_date": day.isoformat(),
-                "include_candles": "true",
-            },
-        )
-        return list((data or {}).get("candles") or [])
-
     async def quote(self, symbol: str) -> dict[str, Any]:
         key = f"{self.exchange}:{symbol}"
         data = await self._get("/market/quote", [("i", key)])

@@ -53,7 +53,8 @@ from app.ai.base import Vote
 from app.ai.consensus import EntryConsensus
 from app.config import Settings
 from app.db import as_utc
-from app.gateways.kite import BrokerGateway, GatewayError
+from app.gateways.analysis import AnalysisGateway
+from app.gateways.kite import GatewayError
 from app.indicators.snapshot import MarketSnapshot
 from app.market_calendar import Clock, MarketCalendar
 from app.models import (
@@ -505,14 +506,14 @@ class JournalRecorder:
         settings: Settings,
         engine: AsyncEngine,
         sessionmaker: async_sessionmaker[AsyncSession],
-        broker: BrokerGateway,
+        analysis: AnalysisGateway,
         calendar: MarketCalendar,
         clock: Clock,
     ) -> None:
         self.s = settings
         self.engine = engine
         self.sessionmaker = sessionmaker
-        self.broker = broker
+        self.analysis = analysis
         self.calendar = calendar
         self.clock = clock
 
@@ -598,6 +599,7 @@ class JournalRecorder:
                 "indicators_daily": (snap.data.get("indicators_daily") if snap else None) or None,
                 "patterns_15m": (snap.data.get("patterns_15m_recent") if snap else None) or None,
                 "patterns_daily": (snap.data.get("patterns_daily_recent") if snap else None) or None,
+                "analysis": (snap.data.get("analysis") if snap else None) or None,
                 "consensus": c.to_dict() if c else None,
             },
             outcome_status="PENDING",
@@ -729,6 +731,7 @@ class JournalRecorder:
                 "indicators_15m": ind15 or None,
                 "indicators_daily": (snapshot.data.get("indicators_daily") if snapshot else None) or None,
                 "patterns_15m": (snapshot.data.get("patterns_15m_recent") if snapshot else None) or None,
+                "analysis": (snapshot.data.get("analysis") if snapshot else None) or None,
                 "consensus": consensus.to_dict() if consensus else None,
                 "thesis": (pos.thesis or "")[:1000] or None,
             },
@@ -780,7 +783,7 @@ class JournalRecorder:
         """(sorted (start UTC, candle) list for the session, error) - fetched once per stock and day."""
         if (symbol, day) not in cache:
             try:
-                raw = await self.broker.candles(symbol, self.s.journal_outcome_interval, day)
+                raw = await self.analysis.candles(symbol, self.s.journal_outcome_interval, day)
                 start, end = self.calendar.session_bounds(day)
                 parsed = ((parse_ts(c["timestamp"], self.calendar), c) for c in raw)
                 candles = sorted(((t, c) for t, c in parsed if start <= t < end), key=lambda tc: tc[0])

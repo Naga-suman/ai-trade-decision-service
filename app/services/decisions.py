@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.activity import log_event
 from app.ai.base import Vote
 from app.models import Decision, ProviderResponse
 
@@ -56,6 +57,28 @@ async def save_decision(
                     error=v.error,
                 )
             )
+    log_event(
+        "decision.saved",
+        status=final_action,
+        message=(consensus or {}).get("reason"),
+        symbol=symbol,
+        decision_id=d.id,
+        kind=kind,
+        position_id=position_id,
+        alert_ids=alert_ids or [],
+        consensus=consensus,
+        risk_result=risk_result,
+        considered=market_context,
+        votes=[
+            {
+                "model": v.voter.key,
+                "latency_ms": v.latency_ms,
+                "error": v.error and v.error[:500],
+                **(v.verdict.model_dump() if v.verdict is not None else {}),
+            }
+            for v in votes
+        ],
+    )
     return d
 
 
@@ -65,3 +88,12 @@ async def update_decision(sessionmaker: async_sessionmaker[AsyncSession], decisi
         if d:
             for k, v in values.items():
                 setattr(d, k, v)
+            risk = values.get("risk_result") or {}
+            log_event(
+                "decision.updated",
+                status=d.final_action,
+                message=risk.get("reason"),
+                symbol=d.symbol,
+                decision_id=d.id,
+                **values,
+            )

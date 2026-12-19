@@ -1,7 +1,7 @@
 """Every EXIT_CHECK_INTERVAL_MINUTES during market hours: reconcile and review every position we opened.
 
 Order of checks per open position:
-1. fresh quote + indicators from kite-connect-analysis (recorded on the decision)
+1. fresh quote (kite-connect-analysis) + analysis (analysis-service), recorded on the decision
 2. hard exits, no AI: stop loss, target, intraday square-off time, max holding time
    (these go ahead even if indicators are unavailable: getting out must not wait)
 3. otherwise the AI panel votes HOLD / EXIT / TIGHTEN_SL (only with indicators)
@@ -18,11 +18,13 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.activity import activity_context, new_evaluation_id
 from app.ai.consensus import ExitStrategy
 from app.ai.prompts import render
 from app.ai.registry import AIPanel
 from app.config import Settings
 from app.db import as_utc, utcnow
+from app.gateways.analysis import AnalysisGateway
 from app.gateways.kite import BrokerGateway, GatewayError
 from app.indicators.snapshot import build_snapshot
 from app.market_calendar import Clock, MarketCalendar
@@ -30,7 +32,7 @@ from app.models import Alert, AlertTicker, Position, PositionStatus, TickerStatu
 from app.schemas import AIExitVerdict
 from app.services.decisions import save_decision
 from app.services.execution import Executor, latest_order_state, minutes_held, pnl
-from app.services.intake import refresh_alert_status
+from app.services.intake import log_stock_status, refresh_alert_status
 from app.services.journal import JournalRecorder, exit_ai_checks, hard_exit_checks
 from app.services.locks import job_lock
 from app.services.notifications import NotificationKind, Notifier
@@ -50,6 +52,7 @@ class ExitManager:
         calendar: MarketCalendar,
         clock: Clock,
         broker: BrokerGateway,
+        analysis: AnalysisGateway,
         panel: AIPanel,
         strategy: ExitStrategy,
         executor: Executor,
@@ -63,6 +66,7 @@ class ExitManager:
         self.calendar = calendar
         self.clock = clock
         self.broker = broker
+        self.analysis = analysis
         self.panel = panel
         self.strategy = strategy
         self.executor = executor
@@ -197,18 +201,30 @@ class ExitManager:
             for t in rows:
                 t.status, t.status_reason, t.updated_at = status, reason, utcnow()
             await refresh_alert_status(s, [t.alert_id for t in rows])
+            await log_stock_status(s, rows)
 
     # ------------------------------------------------------------------ review
     async def review(self, pos: Position, manual_reason: str | None = None) -> bool:
         """Review one OPEN position. Returns True if it was closed."""
+        with activity_context(evaluation_id=new_evaluation_id(), kind="EXIT"):
+            return await self._review(pos, manual_reason)
+
+    async def _review(self, pos: Position, manual_reason: str | None) -> bool:
         now = self.clock.now()
-        scans = await asyncio.gather(
+        answers = await asyncio.gather(
             self.broker.quote(pos.symbol),
-            self.broker.scan(pos.symbol, "15minute", self.s.intraday_scan_days),
-            self.broker.scan(pos.symbol, "day", self.s.daily_scan_days) if pos.product == "CNC" else _none(),
+            self.analysis.analyze_stock(
+                pos.symbol,
+                self.calendar.local(now),
+                calls=("scan_15m", "signals_15m") + (("scan_day", "signals_day") if pos.product == "CNC" else ()),
+                required=("scan_15m",),
+                limit=self.s.analysis_exit_timeout_seconds,
+            ),
             return_exceptions=True,
         )
-        quote, intraday, daily = (None if isinstance(x, BaseException) else x for x in scans)
+        for problem in (x for x in answers if isinstance(x, BaseException)):
+            log.warning("exit check of %s: %s", pos.symbol, problem)
+        quote, analysis = (None if isinstance(x, BaseException) else x for x in answers)
         ltp = float(quote["last_price"]) if quote else pos.last_price
         if quote:
             await self.executor.update(
@@ -217,7 +233,7 @@ class ExitManager:
                 unrealized_pnl=pnl(pos.side, pos.entry_price, ltp, pos.quantity),
                 last_checked_at=now,
             )
-        snapshot = build_snapshot(pos.symbol, quote, intraday, daily) if quote and intraday else None
+        snapshot = build_snapshot(pos.symbol, quote, analysis) if quote and analysis else None
         context = snapshot.to_dict() if snapshot else {"ltp": ltp, "indicators_unavailable": True}
 
         checks = self._hard_checks(pos, ltp, now)
@@ -391,10 +407,6 @@ class ExitManager:
                 raise ValueError(f"position {pos.id} is {pos.status}, not OPEN")
             await self.review(pos, manual_reason="MANUAL")
         return pos
-
-
-async def _none() -> None:
-    return None
 
 
 __all__ = ["ExitManager"]

@@ -8,6 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.config import Settings
 
+# PostgreSQL schema of this service's tables. The database is shared: in `public`,
+# kite-connect-analysis owns `order_charges` and news-signals owns `alembic_version`.
+SCHEMA = "ai_decisions"
+
 
 def create_engine(settings: Settings) -> AsyncEngine:
     if settings.is_sqlite:
@@ -17,6 +21,7 @@ def create_engine(settings: Settings) -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_pre_ping=True,
+        execution_options={"schema_translate_map": {None: SCHEMA}},
     )
 
 

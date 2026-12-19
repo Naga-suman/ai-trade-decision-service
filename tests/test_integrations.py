@@ -14,6 +14,7 @@ from app.ai.base import ProviderError, ProviderSpec
 from app.ai.providers.gemini import GeminiProvider
 from app.ai.providers.openai_compatible import OpenAICompatibleProvider
 from app.ai.registry import AIPanel, build_providers
+from app.container import build_container
 from app.gateways.news import article_to_alert_payload
 from app.main import create_app
 from app.models import Alert, AlertTicker
@@ -275,3 +276,9 @@ async def test_api_trading_flags_alerts_and_auth(container, panel):
         assert (await client.get("/api/v1/alerts", headers={"X-API-Key": "secret"})).status_code == 200
     async with container.sessionmaker() as s:
         assert (await s.execute(select(AlertTicker))).scalars().first().status == "DRY_RUN"
+
+
+async def test_redis_reads_may_take_longer_than_the_listener_waits(settings, broker, panel):
+    c = build_container(settings, broker=broker, panel=panel)
+    assert c.redis.connection_pool.connection_kwargs["socket_timeout"] > settings.stream_block_ms / 1000
+    await c.aclose()

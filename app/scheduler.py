@@ -8,7 +8,7 @@
 | ai_models    | every AI_MODEL_REFRESH_HOURS                 |
 | charges      | every CHARGES_CHECK_INTERVAL_MINUTES + 15:45 |
 | journal      | hourly + 15:50 (scores the day's decisions)  |
-| archive      | daily at ARCHIVE_HOUR:00                     |
+| archive      | daily at ARCHIVE_HOUR:00 + after start-up     |
 
 The entry dispatcher is not here: it is a long-running loop woken by new alerts
 (see EntryEvaluator.run_forever), and the 09:20 deferred run happens naturally
@@ -18,21 +18,33 @@ because deferred tickers become eligible at that time.
 from __future__ import annotations
 
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+from app.activity import log_event
 from app.container import Container
 
 log = logging.getLogger(__name__)
 
 
 async def _safe(name: str, coro_fn) -> None:
+    started, result, error = time.monotonic(), None, None
     try:
         result = await coro_fn()
         log.debug("job %s: %s", name, result)
-    except Exception:
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"[:500]
         log.exception("job %s failed", name)
+    log_event(
+        "job.run",
+        status="FAILED" if error else "OK",
+        message=f"{name}: {error}" if error else name,
+        duration_ms=round((time.monotonic() - started) * 1000),
+        job=name,
+        result=result if isinstance(result, dict | int) else None,
+    )
 
 
 def build_scheduler(c: Container) -> AsyncIOScheduler:
@@ -50,12 +62,12 @@ def build_scheduler(c: Container) -> AsyncIOScheduler:
         id="pre_open",
         **common,
     )
-    if s.backfill_enabled:
+    if s.alert_backfill_enabled:
         sched.add_job(
             _safe,
             "interval",
             args=["backfill", c.backfill.run],
-            minutes=s.backfill_interval_minutes,
+            minutes=s.alert_backfill_interval_minutes,
             next_run_time=datetime.now(UTC) + timedelta(seconds=20),
             id="backfill",
             **common,
@@ -85,5 +97,15 @@ def build_scheduler(c: Container) -> AsyncIOScheduler:
     sched.add_job(
         _safe, "cron", args=["journal", c.journal.run], day_of_week="mon-fri", hour=15, minute=50, id="journal_eod", **common
     )
-    sched.add_job(_safe, "cron", args=["archive", c.archiver.run], hour=s.archive_hour, minute=0, id="archive", **common)
+    # also shortly after start-up: a PC that is switched off at night would never archive otherwise
+    sched.add_job(
+        _safe,
+        "cron",
+        args=["archive", c.archiver.run],
+        hour=s.archive_hour,
+        minute=0,
+        next_run_time=datetime.now(UTC) + timedelta(minutes=2),
+        id="archive",
+        **common,
+    )
     return sched

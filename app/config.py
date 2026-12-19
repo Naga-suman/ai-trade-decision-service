@@ -1,4 +1,4 @@
-"""Settings loaded from environment / .env (see .env.example for every variable)."""
+"""Settings loaded from environment / ../.env, shared by all services (see .env.example for every variable)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,13 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+NIFTY_50 = (
+    "ADANIENT ADANIPORTS APOLLOHOSP ASIANPAINT AXISBANK BAJAJ-AUTO BAJAJFINSV BAJFINANCE BEL BHARTIARTL CIPLA "
+    "COALINDIA DRREDDY EICHERMOT ETERNAL GRASIM HCLTECH HDFCBANK HDFCLIFE HINDALCO HINDUNILVR ICICIBANK INDIGO "
+    "INFY ITC JIOFIN JSWSTEEL KOTAKBANK LT M&M MARUTI MAXHEALTH NESTLEIND NTPC ONGC POWERGRID RELIANCE SBILIFE "
+    "SBIN SHRIRAMFIN SUNPHARMA TATACONSUM TATASTEEL TCS TECHM TITAN TMPV TRENT ULTRACEMCO WIPRO"
+).split()
+
 
 def _split_csv(value: Any) -> Any:
     if isinstance(value, str):
@@ -21,15 +28,16 @@ def _split_csv(value: Any) -> Any:
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=BASE_DIR / ".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=BASE_DIR.parent / ".env", env_file_encoding="utf-8", extra="ignore")
 
     # --- Service -----------------------------------------------------------
     log_level: str = "INFO"
-    service_api_key: str = Field(default="", description="X-API-Key required by this service's API (empty = open)")
+    service_api_key: str = Field(default="", description="X-API-Key shared by all services (empty = open)")
     timezone: str = "Asia/Kolkata"
 
     # --- Infrastructure ----------------------------------------------------
-    database_url: str = "postgresql+asyncpg://ai_decisions:ai_decisions@localhost:5432/ai_decisions"
+    # The database all services share; this one keeps its tables in its own schema (app.db.SCHEMA).
+    database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"
     db_pool_size: int = 10
     db_max_overflow: int = 5
     migrate_on_start: bool = True
@@ -42,19 +50,34 @@ class Settings(BaseSettings):
     stream_block_ms: int = 5000
     stream_reclaim_idle_ms: int = 60_000
 
+    # Activity log, read by logging-service (empty = off)
+    activity_stream: str = "activity:events"
+
     # Safety net: re-read news-signals' REST API for alerts the stream missed
-    news_signals_base_url: str = "http://localhost:8000"
-    backfill_enabled: bool = True
-    backfill_interval_minutes: int = 15
-    backfill_overlap_minutes: int = 10
-    backfill_initial_hours: int = 24
-    backfill_sentiment_threshold: float = 0.70  # must mirror news-signals ALERT_SENTIMENT_THRESHOLD
+    news_api_url: str = "http://localhost:8080"
+    alert_backfill_enabled: bool = True
+    alert_backfill_interval_minutes: int = 15
+    alert_backfill_overlap_minutes: int = 10
+    alert_backfill_initial_hours: int = 24
+    alert_sentiment_threshold: float = 0.70  # same setting news-signals uses
 
     # --- kite-connect-analysis ---------------------------------------------
-    kite_base_url: str = "http://localhost:8001/api/v1"
-    kite_api_key: str = Field(default="", description="X-API-Key of kite-connect-analysis")
+    # Authenticated with service_api_key, which all services share.
+    kite_api_url: str = "http://localhost:8001"  # without /api/v1
     kite_timeout_seconds: float = 20.0
     exchange: str = "NSE"
+
+    # --- analysis-service (all technical analysis) ---------------------------
+    # Authenticated with service_api_key, which all services share.
+    analysis_api_url: str = "http://localhost:8002"  # without /api/v1
+    analysis_timeout_seconds: float = 60.0  # indicators and signals; a stock's first use downloads its history
+    analysis_extra_timeout_seconds: float = 15.0  # levels, relative strength, futures, market: skipped when slower
+    analysis_exit_timeout_seconds: float = 10.0  # exit checks: a stop loss must not wait for analysis
+    analysis_max_age_minutes: int = 45  # no decision when the last 15-minute candle is older
+    analysis_market_ttl_seconds: int = 300  # Dow Theory and breadth are shared by all stocks for this long
+    benchmark_symbol: str = "NSE:NIFTY 50"
+    dow_symbols: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["NSE:NIFTY 50", "NSE:NIFTY BANK"])
+    breadth_symbols: Annotated[list[str], NoDecode] = Field(default_factory=lambda: list(NIFTY_50))
 
     # --- Market calendar ---------------------------------------------------
     holidays_file: Path = BASE_DIR / "config" / "nse_holidays.yaml"
@@ -74,7 +97,7 @@ class Settings(BaseSettings):
     data_retry_minutes: int = 3
     intraday_scan_days: int = 5
     daily_scan_days: int = 400
-    prompt_version: str = "v1"
+    prompt_version: str = "v2"
 
     # --- Consensus ---------------------------------------------------------
     consensus_min_valid_votes: int = 2
@@ -92,6 +115,7 @@ class Settings(BaseSettings):
     min_reward_risk: float = 1.5
     min_sl_atr_multiple: float = 0.5
     max_sl_atr_multiple: float = 3.0
+    min_analysis_agreement: float = 0.5  # share of analysis signals that must point the trade's way (0 = rule off)
     order_fill_wait_seconds: float = 10.0
     order_market_protection: float | None = None  # passed to Kite for MARKET orders when set
 
@@ -171,7 +195,7 @@ class Settings(BaseSettings):
     # {"name","kind":"openai"|"gemini","base_url","api_key","models":[...]|["auto"],"max_models",...}
     ai_extra_providers: Annotated[list[dict[str, Any]], NoDecode] = Field(default_factory=list)
 
-    @field_validator("openrouter_models", "groq_models", "gemini_models", mode="before")
+    @field_validator("openrouter_models", "groq_models", "gemini_models", "dow_symbols", "breadth_symbols", mode="before")
     @classmethod
     def _csv(cls, v: Any) -> Any:
         return _split_csv(v)

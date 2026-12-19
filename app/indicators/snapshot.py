@@ -1,6 +1,6 @@
-"""Compact, prompt-friendly market snapshot built from kite-connect-analysis scans + quote.
+"""Compact, prompt-friendly market snapshot built from analysis-service's answers + the quote.
 
-kite-connect-analysis computes the indicators (SMA/EMA, RSI, MACD, Stochastic,
+analysis-service computes the indicators (SMA/EMA, RSI, MACD, Stochastic,
 ATR, Bollinger, VWAP, OBV) and patterns; this module adds derived values that
 need the quote (gap, change, distances, relative volume).
 """
@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+
+from app.gateways.analysis import StockAnalysis
+from app.indicators.digest import agreement, digest, direction_signals
 
 
 def _r(v: Any, nd: int = 2) -> Any:
@@ -50,6 +53,11 @@ class MarketSnapshot:
     data: dict[str, Any] = field(default_factory=dict)
     atr_intraday: float | None = None
     atr_daily: float | None = None
+    signals: dict[str, dict[str, list[str]]] = field(default_factory=dict)  # product -> {"up": [...], "down": [...]}
+
+    def agreement(self, side: str, product: str) -> float | None:
+        """Share of the analysis signals on the product's timeframe that point the trade's way."""
+        return agreement(self.signals.get(product), side)
 
     def to_dict(self) -> dict[str, Any]:
         return {"symbol": self.symbol, "ltp": self.ltp, **self.data}
@@ -58,9 +66,9 @@ class MarketSnapshot:
 def build_snapshot(
     symbol: str,
     quote: dict[str, Any],
-    intraday_scan: dict[str, Any] | None,
-    daily_scan: dict[str, Any] | None,
+    analysis: StockAnalysis,
 ) -> MarketSnapshot:
+    intraday_scan, daily_scan = analysis.get("scan_15m"), analysis.get("scan_day")
     ltp = float(quote["last_price"])
     ohlc = quote.get("ohlc") or {}
     prev_close = ohlc.get("close")
@@ -103,5 +111,10 @@ def build_snapshot(
         "last_15m_candles": last_intra,
         "indicators_daily": _r(daily),
         "patterns_daily_recent": _recent_patterns(daily_scan, 3),
+        "analysis": digest(analysis),
     }
-    return MarketSnapshot(symbol=symbol, ltp=ltp, data=data, atr_intraday=atr_i, atr_daily=atr_d)
+    signals = {
+        "INTRADAY": direction_signals(analysis.get("signals_15m")),
+        "DELIVERY": direction_signals(analysis.get("signals_day")),
+    }
+    return MarketSnapshot(symbol=symbol, ltp=ltp, data=data, atr_intraday=atr_i, atr_daily=atr_d, signals=signals)

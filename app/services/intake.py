@@ -18,12 +18,35 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.activity import log_event
 from app.db import utcnow
 from app.market_calendar import Clock, MarketCalendar
 from app.models import Alert, AlertStatus, AlertTicker, TickerStatus
 from app.schemas import AlertPayload
 
 log = logging.getLogger(__name__)
+
+
+async def log_stock_status(session: AsyncSession, tickers: Iterable[AlertTicker]) -> None:
+    """Activity log: the new status of each stock of an alert."""
+    tickers = list(tickers)
+    if not tickers:
+        return
+    rows = await session.execute(select(Alert.id, Alert.article_id).where(Alert.id.in_({t.alert_id for t in tickers})))
+    article_of = dict(rows.tuples().all())
+    for t in tickers:
+        log_event(
+            "stock.status",
+            status=t.status,
+            message=t.status_reason,
+            symbol=t.symbol,
+            article_id=article_of.get(t.alert_id),
+            alert_id=t.alert_id,
+            decision_id=t.decision_id,
+            position_id=t.position_id,
+            eligible_at=t.eligible_at,
+            retry_count=t.retry_count,
+        )
 
 
 class AlertIntake:
@@ -96,6 +119,19 @@ class AlertIntake:
                 for t in tickers:
                     t.alert_id = alert.id
                     s.add(t)
+                await s.flush()
+                log_event(
+                    "alert.received",
+                    status=alert.status,
+                    message=alert.title or alert.outcome_summary,
+                    article_id=alert.article_id,
+                    alert_id=alert.id,
+                    source=source,
+                    stream_id=stream_id,
+                    tickers=p.tickers,
+                    urgency_score=p.urgency_score,
+                )
+                await log_stock_status(s, tickers)
         except IntegrityError:
             log.info("alert for article %s already stored (concurrent insert)", p.article_id)
             return None

@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.activity import activity
 from app.api.routes import public, router
 from app.config import get_settings
 from app.container import Container, build_container
@@ -55,6 +56,8 @@ def create_app(container: Container | None = None, start_workers: bool = True) -
         tasks: list[asyncio.Task] = []
         scheduler = None
         if start_workers:
+            if settings.activity_stream:
+                activity.start(c.redis, "ai-trade-decision-service", settings.activity_stream)
             tasks = await start_background(c)
             scheduler = build_scheduler(c)
             scheduler.start()
@@ -68,6 +71,7 @@ def create_app(container: Container | None = None, start_workers: bool = True) -
             for t in tasks:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await t
+            await activity.stop()
             if container is None:
                 await c.aclose()
 

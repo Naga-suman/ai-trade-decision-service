@@ -8,6 +8,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.config import get_settings
+from app.db import SCHEMA
 from app.models import Base
 
 config = context.config
@@ -20,11 +21,25 @@ db_url = (
 config.set_main_option("sqlalchemy.url", db_url.replace("+asyncpg", "+psycopg2").replace("%", "%%"))
 target_metadata = Base.metadata
 
+is_postgres = config.get_main_option("sqlalchemy.url").startswith("postgres")
+version_table_schema = SCHEMA if is_postgres else None
+
+
+def migrate() -> None:
+    with context.begin_transaction():
+        if is_postgres:
+            context.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
+            # LOCAL: undone at commit, so a pooled server connection never keeps it.
+            context.execute(f"SET LOCAL search_path TO {SCHEMA}")
+        context.run_migrations()
+
 
 def run_migrations_offline() -> None:
-    context.configure(url=config.get_main_option("sqlalchemy.url"), target_metadata=target_metadata, literal_binds=True)
-    with context.begin_transaction():
-        context.run_migrations()
+    context.configure(
+        url=config.get_main_option("sqlalchemy.url"), target_metadata=target_metadata, literal_binds=True,
+        version_table_schema=version_table_schema,
+    )
+    migrate()
 
 
 def run_migrations_online() -> None:
@@ -32,9 +47,13 @@ def run_migrations_online() -> None:
         config.get_section(config.config_ini_section, {}), prefix="sqlalchemy.", poolclass=pool.NullPool
     )
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata, render_as_batch=True)
-        with context.begin_transaction():
-            context.run_migrations()
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            render_as_batch=True,
+            version_table_schema=version_table_schema,
+        )
+        migrate()
 
 
 if context.is_offline_mode():

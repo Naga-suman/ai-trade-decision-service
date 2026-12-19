@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.activity import log_event
 from app.config import Settings
 from app.db import as_utc
 from app.gateways.kite import BrokerGateway, GatewayError
@@ -290,6 +291,29 @@ class Executor:
             for k, v in values.items():
                 setattr(row, k, v)
                 setattr(pos, k, v)
+        if "status" in values or "stop_loss" in values:
+            keys = (
+                "side",
+                "product",
+                "quantity",
+                "is_paper",
+                "entry_price",
+                "stop_loss",
+                "target",
+                "exit_price",
+                "exit_reason",
+                "realized_pnl",
+                "note",
+            )
+            log_event(
+                "trade.status" if "status" in values else "trade.stop_moved",
+                status=pos.status,
+                message=pos.exit_reason or pos.note,
+                symbol=pos.symbol,
+                position_id=pos.id,
+                decision_id=pos.entry_decision_id,
+                **{k: getattr(pos, k) for k in keys},
+            )
 
     async def _notify_open(self, pos: Position, paper: bool) -> None:
         await self.notifier.notify(

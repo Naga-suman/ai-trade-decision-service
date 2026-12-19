@@ -3,10 +3,10 @@
 Turns `news-signals` alerts into trades. Every alert is stored and given a status. For each stock in an alert,
 the service:
 
-1. gets indicators from `kite-connect-analysis`;
+1. gets the analysis from `analysis-service` and the quote from `kite-connect-analysis`, all calls **in parallel**;
 2. asks every configured AI model (OpenRouter, Groq, Gemini, …) **in parallel**;
 3. combines their answers by majority vote;
-4. applies hard risk and money rules;
+4. applies hard risk and money rules, including that the analysis must agree with the trade;
 5. places the order through `kite-connect-analysis`.
 
 Every 3 minutes it re-checks the positions it opened and decides whether to close them.
@@ -23,7 +23,9 @@ models and the rules are (see [Decision journal](#decision-journal-model-analysi
 | service | role |
 |---|---|
 | [news-signals](https://github.com/Naga-suman/news-signals) | collects and scores news; publishes each alert to the Redis stream `news:trading_signals:stream` |
-| [kite-connect-analysis](https://github.com/Naga-suman/kite-connect-analysis) | Zerodha Kite gateway: quotes, indicators/patterns, funds, orders, charges |
+| [kite-connect-analysis](https://github.com/Naga-suman/kite-connect-analysis) | Zerodha Kite gateway: quotes, funds, orders, charges |
+| analysis-service | all technical analysis: indicators, patterns, trend signals, levels, market breadth |
+| logging-service | keeps what happened each day (`app/activity.py` sends it) for the UI's Activity page |
 | ai-trade-decision-service (this repo) | decides, places and manages trades; keeps the journal and daily reports |
 
 Stack: Python 3.12, FastAPI, async SQLAlchemy 2 + Alembic (PostgreSQL), Redis Streams, APScheduler (Asia/Kolkata),
@@ -38,7 +40,7 @@ news-signals --XADD--> Redis Stream --consumer group--> store alert (status per 
    otherwise (night / weekend / holiday / late) -> DEFERRED until 09:20 next session
         09:00 pre-open: AI reads overnight news against daily charts (no orders)
         09:20: full re-analysis with fresh 15-min indicators, then trade
-evaluate (grouped per stock): indicators (required) -> AI votes -> consensus -> product -> risk & money -> order
+evaluate (grouped per stock): quote + analysis (parallel, required) -> AI votes -> consensus -> product -> risk & money -> order
 every 3 min: reconcile with broker -> hard exits (SL / target / 15:15 / time) -> AI HOLD / EXIT / TIGHTEN_SL
 every 5 min + 15:45: charges for each filled order -> position net P&L -> daily summary
 every evaluation -> trade_journal, every exit review -> exit_journal (why);
@@ -57,9 +59,33 @@ daily 02:00: rows older than 7 days move to *_archive tables (daily summaries st
 | `charges` | every 5 min + 15:45 | charges for filled orders, net P&L, daily summaries |
 | `journal` | hourly + 15:50 | scores the day's entry and exit decisions against the candles |
 | `ai_models` | every `AI_MODEL_REFRESH_HOURS` | refreshes the list of available models |
-| `archive` | daily at `ARCHIVE_HOUR` (02:00) | moves rows older than `RETENTION_DAYS` to the archive tables |
+| `archive` | daily at `ARCHIVE_HOUR` (02:00) + 2 minutes after start-up | moves rows older than `RETENTION_DAYS` to the archive tables |
 
 Run any job now with `POST /api/v1/jobs/{name}/run`.
+
+## Analysis (analysis-service)
+
+`app/gateways/analysis.py` sends every call for a stock at the same time, together with the quote:
+
+| call | endpoint | needed for an entry |
+|---|---|---|
+| `scan_15m` | `GET /analysis/scan-by-symbol` | yes |
+| `signals_15m` (Murphy checklist, SuperTrend, Keltner, ...) | `POST /analyze` | yes |
+| `scan_day`, `signals_day` | the same two, on daily candles | no (but without daily signals a DELIVERY trade is rejected) |
+| `levels_5m` (pivots, market profile) | `POST /analyze` | no |
+| `relative_strength` against NIFTY 50 | `POST /intermarket` | no |
+| `futures` open interest, F&O stocks only | `POST /futures/summary` | no |
+| `market` (Dow Theory, breadth of the NIFTY 50) | `POST /dow/confirm`, `POST /breadth` | no; shared by all stocks for 5 minutes |
+
+- A needed call that fails stops the evaluation at once; the stock is retried in 3 minutes (`DATA_UNAVAILABLE`).
+  Other calls that fail or are slow are left out and listed under `analysis.unavailable`.
+- Analysis whose last 15-minute candle is older than `ANALYSIS_MAX_AGE_MINUTES` is refused.
+- `app/indicators/digest.py` shrinks the answers to a short summary. It goes into the AI prompt, the decision's
+  `market_context` and the journal.
+- **It can block a trade:** at least `MIN_ANALYSIS_AGREEMENT` (0.5) of the directional signals must point the
+  trade's way, on 15-minute candles for INTRADAY and daily candles for DELIVERY. Otherwise the stock is
+  `REJECTED_RISK` / `ANALYSIS_DISAGREES`. The analysis never starts a trade by itself: the AI vote is still needed.
+- Exit checks wait at most `ANALYSIS_EXIT_TIMEOUT_SECONDS`; stop loss and target work without analysis.
 
 ## Alert statuses
 
@@ -72,7 +98,7 @@ Each stock in an alert has its own status (`alert_tickers.status`):
 | `EVALUATING` | being processed |
 | `IGNORED` | `LOW_URGENCY` / `DUPLICATE_CLUSTER` (same story already decided) |
 | `NO_TRADE` | the AI panel had no majority, low confidence, or vetoed the news |
-| `REJECTED_RISK` | `KILL_SWITCH`, `NO_PRODUCT_ENABLED`, `ALREADY_IN_POSITION`, `INSUFFICIENT_FUNDS`, `MAX_OPEN_POSITIONS`, `DAILY_LOSS_LIMIT`, `REWARD_RISK_TOO_LOW`, `STOP_LOSS_*`, … |
+| `REJECTED_RISK` | `KILL_SWITCH`, `NO_PRODUCT_ENABLED`, `ALREADY_IN_POSITION`, `INSUFFICIENT_FUNDS`, `MAX_OPEN_POSITIONS`, `DAILY_LOSS_LIMIT`, `REWARD_RISK_TOO_LOW`, `STOP_LOSS_*`, `ANALYSIS_DISAGREES`, … |
 | `DATA_UNAVAILABLE` | indicators, quote, funds or AI were unavailable. Retried every 3 min, up to 5 times, then final with a notification |
 | `DRY_RUN` | a paper position was opened |
 | `ORDER_PLACED` / `ORDER_FAILED` | real order sent, or rejected |
@@ -266,13 +292,13 @@ so the providers can be compared later.
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements-dev.txt
-copy .env.example .env   # then fill in keys, DATABASE_URL, KITE_*, NEWS_SIGNALS_BASE_URL
+# settings come from the shared ..\.env: AI keys, DATABASE_URL, KITE_API_URL, ANALYSIS_API_URL, NEWS_API_URL
 .venv\Scripts\uvicorn app.main:app --port 8090
 ```
 
 - Migrations (Alembic) run at startup (`MIGRATE_ON_START`). To run them by hand:
   `.venv\Scripts\python -m alembic upgrade head`.
-- Create the Postgres database named in `DATABASE_URL` first.
+- Tables live in the schema `ai_decisions` of the shared `DATABASE_URL`; the first migration run creates it.
 - `news-signals` must run with `ALERT_STREAM=news:trading_signals:stream`, which is now the default.
 - Update `config/nse_holidays.yaml` every year. `/health` warns when the current year has no holidays listed.
 - Run a single instance. Jobs are guarded by Postgres advisory locks, but `CONSUMER_NAME` must be unique per instance.
@@ -282,7 +308,7 @@ Docker (one process: the API, the stream consumer and the scheduler run together
 
 ```powershell
 docker build -t ai-trade-decision-service .
-docker run --env-file .env -p 8090:8090 ai-trade-decision-service
+docker run --env-file ..\.env -p 8090:8090 ai-trade-decision-service
 ```
 
 ## Project layout
@@ -295,8 +321,8 @@ app/
   market_calendar.py                    NSE sessions, holidays, deferred-run timing
   ai/                                   providers (OpenAI-compatible, Gemini), panel, consensus, prompts
   prompts/                              versioned prompt files (entry / exit / pre-open)
-  gateways/                             kite-connect-analysis and news-signals clients
-  indicators/snapshot.py                market snapshot given to the AI
+  gateways/                             kite-connect-analysis, analysis-service and news-signals clients
+  indicators/snapshot.py, digest.py     market snapshot and analysis summary given to the AI
   risk/rules.py                         hard risk and money rules
   services/                             intake, listener, backfill, evaluator, execution, exits,
                                         pre_open, charges, journal, archive, notifications
@@ -311,7 +337,7 @@ SPEC.md                                 the design spec and the decisions taken
 
 | | |
 |---|---|
-| `GET /health` | DB, Redis, stream backlog, kite reachability, AI voters, warnings |
+| `GET /health` | DB, Redis, stream backlog, kite and analysis-service reachability, AI voters, warnings |
 | `GET/PUT /api/v1/settings/trading` | intraday / delivery / kill-switch flags |
 | `GET /api/v1/alerts?status=&order_placed=&symbol=&day=` | alerts with per-stock status |
 | `GET /api/v1/alerts/{id}` | alert, decisions, and every model's answer |

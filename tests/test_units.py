@@ -9,11 +9,12 @@ import pytest
 from app.ai.base import Vote, Voter, extract_json
 from app.ai.consensus import ConsensusRules, MajorityEntryConsensus, MajorityExitConsensus, decide_product
 from app.config import Settings
+from app.gateways.analysis import StockAnalysis
 from app.indicators.snapshot import build_snapshot
 from app.market_calendar import MarketCalendar
 from app.risk.rules import Budget, RiskInput, check_trade
 from app.schemas import AIEntryVerdict, AIExitVerdict
-from tests.conftest import FRI_20_00_IST, MON_08_00_IST, MON_10_00_IST, MON_15_16_IST, buy, no_trade, scan
+from tests.conftest import FRI_20_00_IST, MON_08_00_IST, MON_10_00_IST, MON_15_16_IST, buy, no_trade, scan, signals
 
 # ------------------------------------------------------------------ JSON extraction
 
@@ -161,6 +162,9 @@ def test_price_above_ten_percent_is_not_money_out():
         ({"open_positions": 5}, "MAX_OPEN_POSITIONS"),
         ({"today_pnl": -2500}, "DAILY_LOSS_LIMIT"),
         ({"side": "SELL", "stop_loss": 1006, "target": 985}, "OK"),
+        ({"analysis_agreement": 0.49, "min_analysis_agreement": 0.5}, "ANALYSIS_DISAGREES"),
+        ({"analysis_agreement": None, "min_analysis_agreement": 0.5}, "ANALYSIS_DISAGREES"),
+        ({"analysis_agreement": 0.5, "min_analysis_agreement": 0.5}, "OK"),
     ],
 )
 def test_risk_rules(kw, reason):
@@ -201,9 +205,22 @@ def test_snapshot_derived_values():
     q = {"last_price": 1000.0, "volume": 50_000, "ohlc": {"open": 990, "high": 1010, "low": 985, "close": 980}}
     daily = scan(atr=20)
     daily["candles"] = [{"volume": 25_000}] * 21
-    s = build_snapshot("INFY", q, scan(), daily)
+    analysis = StockAnalysis({"scan_15m": scan(), "scan_day": daily, "signals_15m": signals(up=6, down=2)})
+    s = build_snapshot("INFY", q, analysis)
     d = s.to_dict()["derived"]
     assert d["gap_pct"] == 1.02 and d["change_pct"] == 2.04 and d["relative_volume_vs_20d"] == 2.0
     assert s.atr_intraday == 4.0 and s.atr_daily == 20
     assert s.to_dict()["patterns_15m_recent"][0]["name"] == "Bullish Engulfing"
+    view = s.to_dict()["analysis"]["intraday_15m"]
+    assert len(view["signals_up"]) == 6 and "supertrend" in view["signals_up"] and view["up_share"] == 0.75
+    assert view["support"] == [[990.12, 992.0]] and "resistance" not in view  # rounded, empty values dropped
+    assert (s.agreement("BUY", "INTRADAY"), s.agreement("SELL", "INTRADAY")) == (0.75, 0.25)
+    assert s.agreement("BUY", "DELIVERY") is None  # no daily signals were loaded
     _ = MON_10_00_IST
+
+
+def test_no_trade_with_zero_horizon_is_a_valid_vote():
+    verdict = AIEntryVerdict.model_validate(
+        {"news_valid": True, "action": "NO_TRADE", "confidence": 0.65, "stop_loss": 0, "target": 0, "time_horizon_minutes": 0}
+    )
+    assert verdict.action == "NO_TRADE" and verdict.time_horizon_minutes is None
