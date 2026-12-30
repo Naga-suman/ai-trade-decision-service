@@ -1,4 +1,18 @@
 # NSE equity trading holidays (weekends are handled automatically).
 # Update this list every year from https://www.nseindia.com/resources/exchange-communication-holidays
 # Format: YYYY-MM-DD. /health reports a warning when the current year has no entries.
-holidays: []
+holidays:
+  # 2027: NSE circular NSE/CMTR/78111 (Circular Ref. No 173/2026), December 22, 2026.
+  # Holidays on a Saturday or Sunday are left out (Mar 6, May 1, Aug 15, Sep 4,
+  # Oct 2, Oct 9, Oct 30, Nov 14, Dec 25).
+  - 2027-01-26  # Republic Day
+  - 2027-03-10  # Id-Ul-Fitr (Ramadan Eid)
+  - 2027-03-22  # Holi
+  - 2027-03-26  # Good Friday
+  - 2027-04-14  # Dr. Baba Saheb Ambedkar Jayanti
+  - 2027-04-15  # Shri Ram Navami
+  - 2027-04-19  # Shri Mahavir Jayanti
+  - 2027-05-17  # Bakri Id
+  - 2027-06-16  # Muharram
+  - 2027-10-29  # Diwali Laxmi Pujan. NSE holds a short Muhurat session that evening
+                # (timings announced later); the bot does not trade it.
