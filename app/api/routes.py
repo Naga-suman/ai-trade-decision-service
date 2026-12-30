@@ -184,6 +184,29 @@ async def list_alerts(
     return {"total": total, "items": items}
 
 
+SCAN_TITLE = "Technical scan (%"  # how the UI's Market scan and the scheduled scan title their alerts
+
+
+@router.get("/scan/sent", tags=["alerts"])
+async def scan_sent(c: Container = Depends(get_container)) -> dict[str, Any]:
+    """Stocks a market scan already sent for today's session or a later one.
+
+    Counted by when each alert is due to be evaluated, so one sent last evening (deferred to
+    09:20 today) counts for today. The Market scan page and the scheduled scan use this to
+    send each stock at most once a day, whichever of them sent it."""
+    since = c.calendar.at(c.calendar.local(c.clock.now()).date(), datetime.min.time())
+    symbols: set[str] = set()
+    async with c.sessionmaker() as s:
+        for alerts, tickers in ((Alert, AlertTicker), (AlertArchive, AlertTickerArchive)):
+            q = (
+                select(tickers.symbol)
+                .join(alerts, alerts.id == tickers.alert_id)
+                .where(alerts.title.like(SCAN_TITLE), func.coalesce(tickers.eligible_at, tickers.created_at) >= since)
+            )
+            symbols.update((await s.execute(q)).scalars())
+    return {"since": since.isoformat(), "symbols": sorted(symbols)}
+
+
 @router.get("/alerts/{alert_id}", tags=["alerts"])
 async def get_alert(alert_id: int, c: Container = Depends(get_container)) -> dict[str, Any]:
     async with c.sessionmaker() as s:

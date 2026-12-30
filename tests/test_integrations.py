@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 
 import httpx
 import respx
@@ -276,6 +277,23 @@ async def test_api_trading_flags_alerts_and_auth(container, panel):
         assert (await client.get("/api/v1/alerts", headers={"X-API-Key": "secret"})).status_code == 200
     async with container.sessionmaker() as s:
         assert (await s.execute(select(AlertTicker))).scalars().first().status == "DRY_RUN"
+
+
+async def test_scan_sent_lists_scan_alerts_due_today_or_later(container, clock):
+    from tests.conftest import MON_10_00_IST
+
+    scan = {"title": "Technical scan (day candles, not news): X reads Strong bearish"}
+    app, client = await api(container)
+    async with app.router.lifespan_context(app), client:
+        clock.set(MON_10_00_IST - timedelta(days=3, hours=1))  # Friday 09:00: evaluated that day
+        await client.post("/api/v1/evaluate", json=alert(90, tickers=["OLD"], **scan))
+        clock.set(MON_10_00_IST - timedelta(days=3) + timedelta(hours=10))  # Friday 20:00: deferred to Monday
+        await client.post("/api/v1/evaluate", json=alert(91, tickers=["MGL"], **scan))
+        clock.set(MON_10_00_IST)
+        await client.post("/api/v1/evaluate", json=alert(92, tickers=["IOC"], **scan))
+        await client.post("/api/v1/evaluate", json=alert(93, tickers=["TCS"]))  # news, not a scan
+        body = (await client.get("/api/v1/scan/sent")).json()
+    assert body["symbols"] == ["IOC", "MGL"]
 
 
 async def test_redis_reads_may_take_longer_than_the_listener_waits(settings, broker, panel):
