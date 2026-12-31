@@ -11,6 +11,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from app.ai.base import LLMProvider, ProviderError, ProviderSpec, Vote, Voter, extract_json
+from app.ai.providers.anthropic import AnthropicProvider
 from app.ai.providers.gemini import GeminiProvider
 from app.ai.providers.openai_compatible import OpenAICompatibleProvider
 
@@ -20,6 +21,7 @@ log = logging.getLogger(__name__)
 PROVIDER_KINDS: dict[str, Callable[[ProviderSpec, float], LLMProvider]] = {
     "openai": OpenAICompatibleProvider,
     "gemini": GeminiProvider,
+    "anthropic": AnthropicProvider,
 }
 
 MODEL_GONE_COOLDOWN_S = 3600
@@ -38,7 +40,7 @@ def build_providers(spec_dicts: list[dict[str, Any]], timeout: float) -> list[LL
         if factory is None:
             log.error("AI provider %s has unknown kind %r; skipping it", spec.name, spec.kind)
             continue
-        providers.append(factory(spec, timeout))
+        providers.append(factory(spec, spec.timeout or timeout))
     return providers
 
 
@@ -120,13 +122,14 @@ class AIPanel:
 
     async def _ask(self, voter: Voter, system: str, user: str, schema: type[BaseModel]) -> Vote:
         provider = self.providers[voter.provider]
+        timeout = provider.spec.timeout or self.timeout
         started = time.monotonic()
         raw: str | None = None
         last_error = "unknown"
         async with self._sem:
             for attempt in range(2):  # one retry, only for server errors / timeouts
                 try:
-                    raw = await asyncio.wait_for(provider.complete(voter.model, system, user), self.timeout)
+                    raw = await asyncio.wait_for(provider.complete(voter.model, system, user), timeout)
                     break
                 except ProviderError as exc:
                     last_error = str(exc)
@@ -143,7 +146,7 @@ class AIPanel:
                         continue
                     break
                 except TimeoutError:
-                    last_error = f"timeout after {self.timeout}s"
+                    last_error = f"timeout after {timeout}s"
                     if attempt == 0:
                         continue
                 except Exception as exc:  # network errors etc.

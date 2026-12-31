@@ -30,6 +30,7 @@ from app.indicators.snapshot import build_snapshot
 from app.market_calendar import Clock, MarketCalendar
 from app.models import Alert, AlertTicker, TickerStatus
 from app.schemas import AIPreOpenVerdict
+from app.services.backlog import trim_backlog
 from app.services.decisions import save_decision
 from app.services.locks import job_lock
 
@@ -85,6 +86,7 @@ class PreOpenPreparer:
         async with job_lock(self.engine, "pre_open") as got:
             if not got:
                 return {"skipped_locked": 1}
+            await trim_backlog(self.sessionmaker, due=due, now=now, limit=self.s.deferred_max_stocks)
             async with self.sessionmaker() as s:
                 rows = (
                     await s.execute(

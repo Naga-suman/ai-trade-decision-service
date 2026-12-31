@@ -394,3 +394,32 @@ async def test_stale_scan_leaves_news_and_live_scans_alone(container, panel, ana
     reasons = {t.alert_id: t.status_reason for t in await tickers(container)}
     assert reasons[old] == "SCAN_SETUP_GONE" and "SCAN_SETUP_GONE" not in (reasons[news], reasons[live])
     assert len(panel.calls) == 1 and "OLD" not in panel.calls[0][1]
+
+
+# ------------------------------------------------------------------ overnight backlog
+
+
+async def test_only_the_strongest_overnight_stocks_are_evaluated(container, panel, clock):
+    container.settings.deferred_max_stocks = 3
+    scan = "Technical scan (day candles, not news): X reads Strong bullish ({} bullish / {} bearish signals)."
+    clock.set(FRI_20_00_IST)
+    store = container.intake.store
+    await store(alert(100, tickers=["NEWSLOW"], urgency_score=0.2, is_breaking=False), source="STREAM")
+    await store(alert(101, tickers=["NEWSTOP"], urgency_score=0.9), source="STREAM")
+    await store(alert(102, tickers=["SCANLOW"], title=scan.format(7, 3)), source="MANUAL")
+    await store(alert(103, tickers=["SCANTOP"], title=scan.format(12, 1)), source="MANUAL")
+    await store(alert(104, tickers=["SCANMID"], title=scan.format(9, 2)), source="MANUAL")
+
+    clock.set(MON_09_00_IST)
+    panel.answers = [{"still_relevant": True, "expected_direction": "BUY", "confidence": 0.7}] * 3
+    assert (await container.pre_open.run())["stocks"] == 3
+    left_out = {t.symbol for t in await tickers(container) if t.status_reason == "OVERNIGHT_LIMIT"}
+    assert left_out == {"SCANLOW", "SCANMID"}  # news and scans take turns: NEWSTOP, SCANTOP, NEWSLOW
+
+    clock.set(MON_09_21_IST)
+    late = await store(alert(105, tickers=["LIVE"]), source="STREAM")  # arrives in market hours: never trimmed
+    panel.answers = [no_trade()] * 3
+    await container.evaluator.dispatch()
+    by_status = {t.symbol: t.status for t in await tickers(container)}
+    assert {s for s, st in by_status.items() if st == TickerStatus.NO_TRADE} == {"NEWSTOP", "SCANTOP", "NEWSLOW", "LIVE"}
+    assert (await get(container, Alert, late)).status == AlertStatus.COMPLETED

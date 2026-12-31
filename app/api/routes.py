@@ -36,6 +36,7 @@ from app.models import (
     TickerStatus,
     TradeJournal,
 )
+from app.services.backlog import BACKLOG_LIMIT
 from app.services.charges import CHARGE_FIELDS
 from app.services.intake import SCAN_TITLE, log_stock_status, refresh_alert_status
 
@@ -203,6 +204,8 @@ async def scan_sent(c: Container = Depends(get_container)) -> dict[str, Any]:
                     alerts.title.like(SCAN_TITLE + "%"),
                     # eligible_at is cleared once evaluated; updated_at is then the evaluation time
                     or_(tickers.eligible_at >= since, tickers.updated_at >= since),
+                    # left out of the 09:20 run, so today's scan may send it again
+                    func.coalesce(tickers.status_reason, "") != BACKLOG_LIMIT,
                 )
             )
             symbols.update((await s.execute(q)).scalars())

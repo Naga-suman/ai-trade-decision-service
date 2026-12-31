@@ -33,6 +33,8 @@ class ProviderSpec:
     include_regex: str = ""
     exclude_regex: str = ""
     headers: dict[str, str] = field(default_factory=dict)
+    timeout: float | None = None  # seconds per call; None = AI_TIMEOUT_SECONDS
+    effort: str = "medium"  # how hard the model thinks (kind "anthropic" only)
 
     @property
     def auto(self) -> bool:
@@ -59,6 +61,8 @@ class ProviderSpec:
             include_regex=d.get("include_regex", "") or "",
             exclude_regex=d.get("exclude_regex", "") or "",
             headers=dict(d.get("headers") or {}),
+            timeout=d.get("timeout"),
+            effort=d.get("effort") or "medium",
         )
 
 

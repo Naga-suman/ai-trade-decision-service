@@ -295,6 +295,7 @@ def settings(tmp_path: Path) -> Settings:
         database_url=f"sqlite+aiosqlite:///{(tmp_path / 'test.db').as_posix()}",
         dry_run=True,
         order_fill_wait_seconds=0,
+        anthropic_api_key="",
         openrouter_api_key="",
         groq_api_key="",
         gemini_api_key="",

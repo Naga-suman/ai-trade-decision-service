@@ -38,6 +38,7 @@ from app.market_calendar import Clock, MarketCalendar
 from app.models import Alert, AlertTicker, Decision, JournalOutcome, Position, PositionStatus, TickerStatus
 from app.risk.rules import Budget, RiskInput, check_trade
 from app.schemas import AIEntryVerdict
+from app.services.backlog import trim_backlog
 from app.services.charges import ChargesRecorder
 from app.services.decisions import save_decision, update_decision
 from app.services.execution import Executor
@@ -131,6 +132,7 @@ class EntryEvaluator:
             now = self.clock.now()
             if not self.calendar.in_entry_window(now):
                 return {"rolled_over": await self._roll_over(now)}
+            await trim_backlog(self.sessionmaker, due=now, now=now, limit=self.s.deferred_max_stocks)
             groups = await self._claim(now)
             if not groups:
                 return {"groups": 0}

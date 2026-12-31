@@ -4,7 +4,7 @@ Turns `news-signals` alerts into trades. Every alert is stored and given a statu
 the service:
 
 1. gets the analysis from `analysis-service` and the quote from `kite-connect-analysis`, all calls **in parallel**;
-2. asks every configured AI model (OpenRouter, Groq, Gemini, …) **in parallel**;
+2. asks every configured AI model (Claude, OpenRouter, Groq, Gemini, …) **in parallel**;
 3. combines their answers by majority vote;
 4. applies hard risk and money rules, including that the analysis must agree with the trade;
 5. places the order through `kite-connect-analysis`.
@@ -319,7 +319,7 @@ app/
   config.py                             all settings (see .env.example)
   models.py, db.py                      tables (+ archive twins), sessions
   market_calendar.py                    NSE sessions, holidays, deferred-run timing
-  ai/                                   providers (OpenAI-compatible, Gemini), panel, consensus, prompts
+  ai/                                   providers (Claude, OpenAI-compatible, Gemini), panel, consensus, prompts
   prompts/                              versioned prompt files (entry / exit / pre-open)
   gateways/                             kite-connect-analysis, analysis-service and news-signals clients
   indicators/snapshot.py, digest.py     market snapshot and analysis summary given to the AI

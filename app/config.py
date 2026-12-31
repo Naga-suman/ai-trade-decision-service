@@ -6,7 +6,7 @@ import json
 from datetime import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -91,6 +91,7 @@ class Settings(BaseSettings):
     # --- Evaluation --------------------------------------------------------
     dispatch_interval_seconds: int = 30
     max_concurrent_evaluations: int = 3
+    deferred_max_stocks: int = 30  # strongest stocks kept for the 09:20 run (0 = all)
     cluster_dedup_hours: int = 6
     min_urgency: float = 0.0
     max_data_retries: int = 5
@@ -166,6 +167,14 @@ class Settings(BaseSettings):
     ai_model_refresh_hours: int = 6
     ai_rate_limit_cooldown_seconds: int = 60
 
+    # Claude (Anthropic). Paid; the key comes from platform.claude.com. No key = not used.
+    anthropic_enabled: bool = True
+    anthropic_api_key: str = ""
+    anthropic_base_url: str = "https://api.anthropic.com"
+    anthropic_models: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["claude-opus-5-6", "claude-sonnet-5-6"])
+    anthropic_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    anthropic_timeout_seconds: float = 60.0  # these models think before they answer
+
     openrouter_enabled: bool = True
     openrouter_api_key: str = ""
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
@@ -192,10 +201,12 @@ class Settings(BaseSettings):
     gemini_exclude_regex: str = r"embed|image|tts|live|audio|vision|exp|aqa|veo|imagen|robotics|computer-use|nano"
 
     # Future providers without code: JSON list of
-    # {"name","kind":"openai"|"gemini","base_url","api_key","models":[...]|["auto"],"max_models",...}
+    # {"name","kind":"openai"|"gemini"|"anthropic","base_url","api_key","models":[...]|["auto"],"max_models",...}
     ai_extra_providers: Annotated[list[dict[str, Any]], NoDecode] = Field(default_factory=list)
 
-    @field_validator("openrouter_models", "groq_models", "gemini_models", "dow_symbols", "breadth_symbols", mode="before")
+    @field_validator(
+        "anthropic_models", "openrouter_models", "groq_models", "gemini_models", "dow_symbols", "breadth_symbols", mode="before"
+    )
     @classmethod
     def _csv(cls, v: Any) -> Any:
         return _split_csv(v)
@@ -218,6 +229,16 @@ class Settings(BaseSettings):
     def provider_specs(self) -> list[dict[str, Any]]:
         """Every configured provider as a plain dict understood by app.ai.registry."""
         specs: list[dict[str, Any]] = [
+            {
+                "name": "anthropic",
+                "kind": "anthropic",
+                "enabled": self.anthropic_enabled and bool(self.anthropic_api_key),
+                "api_key": self.anthropic_api_key,
+                "base_url": self.anthropic_base_url,
+                "models": self.anthropic_models,
+                "timeout": self.anthropic_timeout_seconds,
+                "effort": self.anthropic_effort,
+            },
             {
                 "name": "openrouter",
                 "kind": "openai",
