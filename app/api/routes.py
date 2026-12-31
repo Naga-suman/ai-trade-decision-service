@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import func, select, union_all
+from sqlalchemy import func, or_, select, union_all
 
 from app.container import Container
 from app.db import as_utc
@@ -37,7 +37,7 @@ from app.models import (
     TradeJournal,
 )
 from app.services.charges import CHARGE_FIELDS
-from app.services.intake import log_stock_status, refresh_alert_status
+from app.services.intake import SCAN_TITLE, log_stock_status, refresh_alert_status
 
 
 def get_container(request: Request) -> Container:
@@ -184,16 +184,14 @@ async def list_alerts(
     return {"total": total, "items": items}
 
 
-SCAN_TITLE = "Technical scan (%"  # how the UI's Market scan and the scheduled scan title their alerts
-
-
 @router.get("/scan/sent", tags=["alerts"])
 async def scan_sent(c: Container = Depends(get_container)) -> dict[str, Any]:
     """Stocks a market scan already sent for today's session or a later one.
 
-    Counted by when each alert is due to be evaluated, so one sent last evening (deferred to
-    09:20 today) counts for today. The Market scan page and the scheduled scan use this to
-    send each stock at most once a day, whichever of them sent it."""
+    Counted by when each alert is due to be evaluated or was last worked on, so one sent last
+    evening (deferred to 09:20 today) counts for today, before and after its evaluation. The
+    Market scan page and the scheduled scan use this to send each stock at most once a day,
+    whichever of them sent it."""
     since = c.calendar.at(c.calendar.local(c.clock.now()).date(), datetime.min.time())
     symbols: set[str] = set()
     async with c.sessionmaker() as s:
@@ -201,7 +199,11 @@ async def scan_sent(c: Container = Depends(get_container)) -> dict[str, Any]:
             q = (
                 select(tickers.symbol)
                 .join(alerts, alerts.id == tickers.alert_id)
-                .where(alerts.title.like(SCAN_TITLE), func.coalesce(tickers.eligible_at, tickers.created_at) >= since)
+                .where(
+                    alerts.title.like(SCAN_TITLE + "%"),
+                    # eligible_at is cleared once evaluated; updated_at is then the evaluation time
+                    or_(tickers.eligible_at >= since, tickers.updated_at >= since),
+                )
             )
             symbols.update((await s.execute(q)).scalars())
     return {"since": since.isoformat(), "symbols": sorted(symbols)}

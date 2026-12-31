@@ -29,6 +29,7 @@ from tests.conftest import (
     alert,
     buy,
     no_trade,
+    signals,
 )
 
 
@@ -352,3 +353,44 @@ async def test_archive_moves_old_rows_but_keeps_live_work(container, panel, brok
     assert (await get(container, Position, pos.id)).status == PositionStatus.OPEN
     assert len(await all_rows(container, DecisionArchive)) == 1
     assert len(await all_rows(container, ProviderResponseArchive)) == 3
+
+
+# ------------------------------------------------------------------ market scans sent while closed
+
+SCAN = "Technical scan (day candles, not news): INFY reads {} (9 bullish / 1 bearish signals). RSI 62.0."
+
+
+async def test_overnight_scan_that_no_longer_holds_is_dropped_without_ai(container, panel, analysis, clock):
+    clock.set(FRI_20_00_IST)
+    aid = await container.intake.store(alert(80, title=SCAN.format("Strong bullish")), source="MANUAL")
+    clock.set(MON_09_21_IST)
+    analysis.answers["signals_day"] = signals(up=2, down=6)
+    await container.evaluator.dispatch()
+    (t,) = await tickers(container, aid)
+    assert (t.status, t.status_reason) == (TickerStatus.NO_TRADE, "SCAN_SETUP_GONE") and panel.calls == []
+
+
+async def test_overnight_scan_that_still_holds_goes_to_ai_with_a_warning(container, panel, analysis, clock):
+    clock.set(FRI_20_00_IST)
+    aid = await container.intake.store(alert(81, title=SCAN.format("Strong bearish")), source="MANUAL")
+    clock.set(MON_09_21_IST)
+    analysis.answers["signals_day"] = signals(up=2, down=6)
+    panel.answers = [no_trade()] * 3
+    await container.evaluator.dispatch()
+    (t,) = await tickers(container, aid)
+    assert t.status == TickerStatus.NO_TRADE and t.status_reason != "SCAN_SETUP_GONE"
+    assert "readings in this headline are OLD" in panel.calls[-1][1]
+
+
+async def test_stale_scan_leaves_news_and_live_scans_alone(container, panel, analysis, clock):
+    clock.set(FRI_20_00_IST)
+    old = await container.intake.store(alert(82, title=SCAN.format("Strong bullish")), source="MANUAL")
+    news = await container.intake.store(alert(83), source="STREAM")
+    clock.set(MON_10_00_IST)
+    live = await container.intake.store(alert(84, title=SCAN.format("Strong bullish")), source="MANUAL")
+    analysis.answers["signals_day"] = signals(up=2, down=6)
+    panel.answers = [no_trade()] * 3
+    await container.evaluator.dispatch()
+    reasons = {t.alert_id: t.status_reason for t in await tickers(container)}
+    assert reasons[old] == "SCAN_SETUP_GONE" and "SCAN_SETUP_GONE" not in (reasons[news], reasons[live])
+    assert len(panel.calls) == 1 and "OLD" not in panel.calls[0][1]

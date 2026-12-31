@@ -41,7 +41,7 @@ from app.schemas import AIEntryVerdict
 from app.services.charges import ChargesRecorder
 from app.services.decisions import save_decision, update_decision
 from app.services.execution import Executor
-from app.services.intake import log_stock_status, refresh_alert_status
+from app.services.intake import log_stock_status, refresh_alert_status, scan_side
 from app.services.journal import EvalContext, JournalRecorder
 from app.services.locks import job_lock
 from app.services.notifications import NotificationKind, Notifier
@@ -299,6 +299,10 @@ class EntryEvaluator:
 
         ctx.stage = "DATA"
         snapshot = ctx.snapshot = await self.market_snapshot(symbol)
+        items = await self._drop_stale_scans(items, snapshot, ctx)
+        if not items:
+            return
+        ctx.items, ctx.deferred = items, any(it.ticker.deferred for it in items)
         ctx.stage = "AI"
         deferred = any(it.ticker.deferred for it in items)
         alert_ids = [it.alert.id for it in items]
@@ -504,6 +508,19 @@ class EntryEvaluator:
             await self._finish(group, TickerStatus.IGNORED, reason, ctx=sub_ctx)
         return keep
 
+    async def _drop_stale_scans(self, items: list[Item], snapshot: MarketSnapshot, ctx: EvalContext) -> list[Item]:
+        """A market scan that waited for this session is judged on today's data: it goes no further when
+        the daily signals no longer lean its way. Without daily signals the AI panel decides."""
+        stale: list[Item] = []
+        for it in items:
+            side = scan_side(it.alert.title) if it.ticker.deferred else None
+            agree = snapshot.agreement(side, "DELIVERY") if side else None
+            if agree is not None and agree < self.s.min_analysis_agreement:
+                stale.append(it)
+        if stale:
+            await self._finish(stale, TickerStatus.NO_TRADE, "SCAN_SETUP_GONE", ctx=replace(ctx, items=stale, stage="FILTER"))
+        return [it for it in items if it not in stale]
+
     async def _exposure(self) -> tuple[int, float, float]:
         """(open position count, rupees deployed, today's P&L) for the current mode.
         Today's P&L = realised + unrealised - charges already recorded today."""
@@ -557,5 +574,10 @@ class EntryEvaluator:
                 f"event={p.get('event_type')} sentiment={p.get('sentiment_score')} urgency={p.get('urgency_score')} "
                 f"breaking={p.get('is_breaking')} first_report={p.get('is_first_report')} "
                 f"horizon={p.get('impact_horizon')} topics={p.get('topics')}"
+                + (
+                    " [scanned before this session: the readings in this headline are OLD, use the market data below]"
+                    if it.ticker.deferred and scan_side(it.alert.title)
+                    else ""
+                )
             )
         return "\n".join(lines)

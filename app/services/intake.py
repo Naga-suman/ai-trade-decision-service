@@ -26,6 +26,16 @@ from app.schemas import AlertPayload
 
 log = logging.getLogger(__name__)
 
+SCAN_TITLE = "Technical scan ("  # how the UI's Market scan and the scheduled scan title their alerts
+
+
+def scan_side(title: str | None) -> str | None:
+    """BUY or SELL when the alert is a market scan that reads bullish or bearish; None for news."""
+    if not title or not title.startswith(SCAN_TITLE):
+        return None
+    label = title.partition(" reads ")[2].partition(" (")[0].lower()
+    return "BUY" if "bullish" in label else "SELL" if "bearish" in label else None
+
 
 async def log_stock_status(session: AsyncSession, tickers: Iterable[AlertTicker]) -> None:
     """Activity log: the new status of each stock of an alert."""

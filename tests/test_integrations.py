@@ -20,7 +20,7 @@ from app.gateways.news import article_to_alert_payload
 from app.main import create_app
 from app.models import Alert, AlertTicker
 from app.schemas import AIEntryVerdict
-from tests.conftest import alert, buy
+from tests.conftest import alert, buy, no_trade
 
 # ------------------------------------------------------------------ providers
 
@@ -279,21 +279,32 @@ async def test_api_trading_flags_alerts_and_auth(container, panel):
         assert (await s.execute(select(AlertTicker))).scalars().first().status == "DRY_RUN"
 
 
-async def test_scan_sent_lists_scan_alerts_due_today_or_later(container, clock):
+async def test_scan_sent_lists_scan_alerts_due_today_or_later(container, clock, panel):
     from tests.conftest import MON_10_00_IST
 
+    panel.answers = [no_trade()] * 3
     scan = {"title": "Technical scan (day candles, not news): X reads Strong bearish"}
     app, client = await api(container)
     async with app.router.lifespan_context(app), client:
         clock.set(MON_10_00_IST - timedelta(days=3, hours=1))  # Friday 09:00: evaluated that day
         await client.post("/api/v1/evaluate", json=alert(90, tickers=["OLD"], **scan))
+        clock.set(MON_10_00_IST - timedelta(days=3))
+        await container.evaluator.dispatch()
         clock.set(MON_10_00_IST - timedelta(days=3) + timedelta(hours=10))  # Friday 20:00: deferred to Monday
         await client.post("/api/v1/evaluate", json=alert(91, tickers=["MGL"], **scan))
         clock.set(MON_10_00_IST)
         await client.post("/api/v1/evaluate", json=alert(92, tickers=["IOC"], **scan))
         await client.post("/api/v1/evaluate", json=alert(93, tickers=["TCS"]))  # news, not a scan
         body = (await client.get("/api/v1/scan/sent")).json()
-    assert body["symbols"] == ["IOC", "MGL"]
+        assert body["symbols"] == ["IOC", "MGL"]
+        # Still counted once evaluated, although that clears when it was due.
+        await container.evaluator.dispatch()
+        async with container.sessionmaker() as s:
+            rows = (await s.execute(select(AlertTicker).where(AlertTicker.symbol == "MGL"))).scalars().all()
+        assert [t.eligible_at for t in rows if t.status == "NO_TRADE"] == [None]
+        assert (await client.get("/api/v1/scan/sent")).json()["symbols"] == ["IOC", "MGL"]
+        clock.set(MON_10_00_IST + timedelta(days=1))  # a new day starts empty
+        assert (await client.get("/api/v1/scan/sent")).json()["symbols"] == []
 
 
 async def test_redis_reads_may_take_longer_than_the_listener_waits(settings, broker, panel):
