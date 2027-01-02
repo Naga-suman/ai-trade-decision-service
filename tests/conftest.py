@@ -87,6 +87,10 @@ class FakeBroker:
         self.broker_positions: list[dict[str, Any]] = []
         self.broker_holdings: list[dict[str, Any]] = []
         self.order_book: list[dict[str, Any]] = []
+        self.nifty_change_pct = 0.0
+        self.depth: dict[str, Any] | None = None
+        self.stops: dict[str, dict[str, Any]] = {}  # stop orders by id, as Kite's order book shows them
+        self.forgotten: set[str] = set()  # order ids from an earlier day
         self.charge_requests: list[list[dict[str, Any]]] = []
 
     def _maybe_fail(self, name: str) -> None:
@@ -95,7 +99,14 @@ class FakeBroker:
 
     async def quote(self, symbol):
         self._maybe_fail("quote")
-        return {"last_price": self.ltp, "volume": 50_000, "ohlc": {"open": 990.0, "high": 1010.0, "low": 985.0, "close": 980.0}}
+        if symbol == "NIFTY 50":
+            return {"last_price": 25_000 * (1 + self.nifty_change_pct / 100), "ohlc": {"close": 25_000}}
+        book = {"depth": self.depth} if self.depth else {}
+        return book | {
+            "last_price": self.ltp,
+            "volume": 50_000,
+            "ohlc": {"open": 990.0, "high": 1010.0, "low": 985.0, "close": 980.0},
+        }
 
     async def positions(self):
         self._maybe_fail("positions")
@@ -109,15 +120,38 @@ class FakeBroker:
         return {"net": self.funds, "available": {"cash": self.funds}}
 
     async def orders(self):
-        return self.order_book
+        self._maybe_fail("orders")
+        return self.order_book + [o for i, o in self.stops.items() if i not in self.forgotten]
 
     async def order_history(self, order_id):
+        if order_id in self.forgotten:
+            raise GatewayError("unknown order", status_code=502)
+        if order_id in self.stops:
+            return [self.stops[order_id]]
         return [{"status": "OPEN"}, {"status": self.order_status, "average_price": self.ltp, "status_message": None}]
 
     async def place_order(self, order):
         self._maybe_fail("place_order")
+        if order["order_type"] == "SL-M":
+            self._maybe_fail("place_stop")
         self.orders_placed.append(order)
-        return f"OID{len(self.orders_placed)}"
+        order_id = f"OID{len(self.orders_placed)}"
+        if order["order_type"] == "SL-M":
+            self.stops[order_id] = {"order_id": order_id, "tag": order["tag"], "status": "TRIGGER PENDING"}
+        return order_id
+
+    async def modify_order(self, order_id, changes):
+        self._maybe_fail("modify_order")
+        self.stops[order_id].update(changes)
+
+    async def cancel_order(self, order_id):
+        self._maybe_fail("cancel_order")
+        if self.stops[order_id]["status"] == "COMPLETE":
+            raise GatewayError("order already complete", status_code=502)
+        self.stops[order_id]["status"] = "CANCELLED"
+
+    async def tick_size(self, symbol):
+        return 0.05
 
     async def order_charges(self, orders):
         """Kite contract-note shape with fixed figures: 8.91 per order."""
@@ -295,6 +329,7 @@ def settings(tmp_path: Path) -> Settings:
         database_url=f"sqlite+aiosqlite:///{(tmp_path / 'test.db').as_posix()}",
         dry_run=True,
         order_fill_wait_seconds=0,
+        min_traded_value_crore=0,  # the fake candles trade next to nothing
         anthropic_api_key="",
         openrouter_api_key="",
         groq_api_key="",

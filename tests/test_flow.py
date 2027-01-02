@@ -113,7 +113,8 @@ async def test_real_order_is_sent_with_tag_and_fill_price(container, panel, brok
     await container.evaluator.dispatch()
     (t,) = await tickers(container, aid)
     assert t.status == TickerStatus.ORDER_PLACED
-    (order,) = broker.orders_placed
+    order, stop = broker.orders_placed
+    assert (stop["order_type"], stop["transaction_type"], stop["trigger_price"]) == ("SL-M", "SELL", 994)
     assert order["tag"] == f"aitd{t.decision_id}" and order["product"] == "MIS" and order["quantity"] == 10
     pos = await get(container, Position, t.position_id)
     assert pos.status == PositionStatus.OPEN and pos.entry_order_id == "OID1" and pos.entry_price == 1000
@@ -423,3 +424,118 @@ async def test_only_the_strongest_overnight_stocks_are_evaluated(container, pane
     by_status = {t.symbol: t.status for t in await tickers(container)}
     assert {s for s, st in by_status.items() if st == TickerStatus.NO_TRADE} == {"NEWSTOP", "SCANTOP", "NEWSLOW", "LIVE"}
     assert (await get(container, Alert, late)).status == AlertStatus.COMPLETED
+
+
+# ------------------------------------------------------------------ stop-loss order at the broker
+
+
+async def open_live(container, panel, broker, settings, article_id=200):
+    settings.dry_run = False
+    pos = await open_paper_position(container, panel, article_id)
+    broker.broker_positions = [{"tradingsymbol": "INFY", "product": "MIS", "quantity": 10}]
+    assert pos.stop_order_id in broker.stops
+    return pos
+
+
+async def test_stop_filled_at_the_broker_closes_the_position_and_blocks_reentry(container, panel, broker, settings):
+    pos = await open_live(container, panel, broker, settings)
+    broker.stops[pos.stop_order_id] |= {"status": "COMPLETE", "average_price": 993.5}
+    broker.broker_positions = [{"tradingsymbol": "INFY", "product": "MIS", "quantity": 0}]
+    sent = len(broker.orders_placed)
+    await container.exits.run()
+    pos = await get(container, Position, pos.id)
+    assert (pos.status, pos.exit_reason, pos.exit_price, pos.realized_pnl) == ("CLOSED", "STOP_LOSS", 993.5, -65)
+    assert len(broker.orders_placed) == sent  # no second exit order
+
+    again = await container.intake.store(alert(201), source="STREAM")
+    await container.evaluator.dispatch()
+    assert (await tickers(container, again))[0].status_reason == "STOPPED_OUT_TODAY"
+
+
+async def test_our_exit_cancels_the_stop_first(container, panel, broker, settings):
+    pos = await open_live(container, panel, broker, settings)
+    broker.ltp = 1016
+    await container.exits.run()
+    assert broker.stops[pos.stop_order_id]["status"] == "CANCELLED"
+    assert (await get(container, Position, pos.id)).exit_reason == "TARGET"
+
+
+async def test_no_exit_order_while_the_stop_may_still_be_live(container, panel, broker, settings):
+    pos = await open_live(container, panel, broker, settings)
+    broker.ltp, broker.fail = 1016, {"cancel_order"}
+    sent = len(broker.orders_placed)
+    await container.exits.run()
+    assert len(broker.orders_placed) == sent
+    assert (await get(container, Position, pos.id)).status == PositionStatus.OPEN
+    broker.fail = set()
+    await container.exits.run()
+    assert (await get(container, Position, pos.id)).status == PositionStatus.CLOSED
+
+
+async def test_stop_partly_filled_leaves_only_the_rest_to_close(container, panel, broker, settings):
+    pos = await open_live(container, panel, broker, settings)
+    broker.stops[pos.stop_order_id]["filled_quantity"] = 4
+    broker.ltp = 1016
+    await container.exits.run()
+    assert broker.orders_placed[-1]["quantity"] == 6
+
+
+async def test_position_closed_by_hand_takes_its_stop_with_it(container, panel, broker, settings):
+    pos = await open_live(container, panel, broker, settings)
+    broker.broker_positions = [{"tradingsymbol": "INFY", "product": "MIS", "quantity": 0}]
+    await container.exits.run()
+    assert broker.stops[pos.stop_order_id]["status"] == "CANCELLED"
+    assert (await get(container, Position, pos.id)).status == PositionStatus.CLOSED_EXTERNAL
+
+
+async def test_missing_or_lapsed_stop_is_placed_again_once(container, panel, broker, settings):
+    settings.dry_run, broker.fail = False, {"place_stop"}
+    pos = await open_paper_position(container, panel, 210)
+    assert pos.status == PositionStatus.OPEN and pos.stop_order_id is None
+    assert any(n.kind == "STOP_ORDER_FAILED" for n in await all_rows(container, Notification))
+    broker.broker_positions = [{"tradingsymbol": "INFY", "product": "MIS", "quantity": 10}]
+    broker.fail, panel.answers = set(), [{"action": "HOLD", "confidence": 0.5}] * 3
+    await container.exits.run()
+    await container.exits.run()
+    first = (await get(container, Position, pos.id)).stop_order_id
+    assert list(broker.stops) == [first]
+    broker.forgotten.add(first)  # next day: yesterday's order is gone
+    await container.exits.run()
+    assert (await get(container, Position, pos.id)).stop_order_id not in (None, first) and len(broker.stops) == 2
+
+
+async def test_tightening_moves_the_stop_order(container, panel, broker, settings):
+    pos = await open_live(container, panel, broker, settings)
+    broker.ltp = 1008
+    panel.answers = [{"action": "TIGHTEN_SL", "new_stop_loss": 1002.03, "confidence": 0.7}] * 3
+    await container.exits.run()
+    assert broker.stops[pos.stop_order_id]["trigger_price"] == 1002.0
+
+
+# ------------------------------------------------------------------ price and market at order time
+
+
+async def test_trade_is_judged_on_the_price_after_the_ai_answered(container, panel, broker):
+    answer = panel.vote
+
+    async def slow_vote(*args):
+        broker.ltp = 1014  # nearly at the target by now
+        return await answer(*args)
+
+    panel.vote, panel.answers = slow_vote, [buy()] * 3
+    aid = await container.intake.store(alert(220), source="STREAM")
+    await container.evaluator.dispatch()
+    assert (await tickers(container, aid))[0].status_reason == "REWARD_RISK_TOO_LOW"
+
+
+async def test_no_buy_in_a_falling_market_and_paper_pays_the_spread(container, panel, broker):
+    broker.nifty_change_pct = -0.4
+    panel.answers = [buy()] * 3
+    aid = await container.intake.store(alert(221), source="STREAM")
+    await container.evaluator.dispatch()
+    assert (await tickers(container, aid))[0].status_reason == "AGAINST_MARKET"
+
+    broker.nifty_change_pct = 0.4
+    broker.depth = {"buy": [{"price": 999.5}], "sell": [{"price": 1000.5}]}
+    pos = await open_paper_position(container, panel, 222)
+    assert pos.entry_price == 1000.5

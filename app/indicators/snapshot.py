@@ -53,6 +53,7 @@ class MarketSnapshot:
     data: dict[str, Any] = field(default_factory=dict)
     atr_intraday: float | None = None
     atr_daily: float | None = None
+    traded_value_crore: float | None = None  # average of the last 20 days
     signals: dict[str, dict[str, list[str]]] = field(default_factory=dict)  # product -> {"up": [...], "down": [...]}
 
     def agreement(self, side: str, product: str) -> float | None:
@@ -117,4 +118,12 @@ def build_snapshot(
         "INTRADAY": direction_signals(analysis.get("signals_15m")),
         "DELIVERY": direction_signals(analysis.get("signals_day")),
     }
-    return MarketSnapshot(symbol=symbol, ltp=ltp, data=data, atr_intraday=atr_i, atr_daily=atr_d, signals=signals)
+    return MarketSnapshot(
+        symbol=symbol,
+        ltp=ltp,
+        data=data,
+        atr_intraday=atr_i,
+        atr_daily=atr_d,
+        traded_value_crore=round(avg_vol * ltp / 1e7, 2) if avg_vol else None,
+        signals=signals,
+    )

@@ -117,6 +117,14 @@ class Settings(BaseSettings):
     min_sl_atr_multiple: float = 0.5
     max_sl_atr_multiple: float = 3.0
     min_analysis_agreement: float = 0.5  # share of analysis signals that must point the trade's way (0 = rule off)
+    # Market direction: no BUY while the index is down this % or more on the day, no SELL while it is up
+    # as much (0 = rule off).
+    market_direction_pct: float = 0.25
+    market_index_symbol: str = "NIFTY 50"
+    min_traded_value_crore: float = 10.0  # average daily traded value, Rs crore (0 = rule off)
+    max_spread_pct: float = 0.15  # gap between best buy and sell price (0 = rule off)
+    block_reentry_after_stop: bool = True  # a stock whose stop loss was hit is left alone for the day
+    broker_stop_orders: bool = True  # live trades: keep a stop-loss order at the broker
     order_fill_wait_seconds: float = 10.0
     order_market_protection: float | None = None  # passed to Kite for MARKET orders when set
 

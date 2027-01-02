@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 
 import pytest
@@ -10,10 +11,12 @@ from app.ai.base import Vote, Voter, extract_json
 from app.ai.consensus import ConsensusRules, MajorityEntryConsensus, MajorityExitConsensus, decide_product
 from app.config import Settings
 from app.gateways.analysis import StockAnalysis
+from app.gateways.kite import spread_pct
 from app.indicators.snapshot import build_snapshot
 from app.market_calendar import MarketCalendar
 from app.risk.rules import Budget, RiskInput, check_trade
 from app.schemas import AIEntryVerdict, AIExitVerdict
+from app.services.execution import on_tick
 from tests.conftest import FRI_20_00_IST, MON_08_00_IST, MON_10_00_IST, MON_15_16_IST, buy, no_trade, scan, signals
 
 # ------------------------------------------------------------------ JSON extraction
@@ -224,3 +227,37 @@ def test_no_trade_with_zero_horizon_is_a_valid_vote():
         {"news_valid": True, "action": "NO_TRADE", "confidence": 0.65, "stop_loss": 0, "target": 0, "time_horizon_minutes": 0}
     )
     assert verdict.action == "NO_TRADE" and verdict.time_horizon_minutes is None
+
+
+@pytest.mark.parametrize(
+    ("kw", "reason"),
+    [
+        ({"side": "SELL", "index_change_pct": 0.3, "stop_loss": 1006, "target": 985}, "AGAINST_MARKET"),
+        ({"side": "SELL", "index_change_pct": 0.1, "stop_loss": 1006, "target": 985}, "OK"),
+        ({"index_change_pct": -0.3}, "AGAINST_MARKET"),
+        ({"index_change_pct": 0.3}, "OK"),
+        ({"index_change_pct": None}, "AGAINST_MARKET"),
+        ({"index_change_pct": 0, "traded_value_crore": 4}, "TOO_FEW_SHARES_TRADED"),
+        ({"index_change_pct": 0, "traded_value_crore": None}, "TOO_FEW_SHARES_TRADED"),
+        ({"index_change_pct": 0, "spread_pct": 0.3}, "SPREAD_TOO_WIDE"),
+        ({"index_change_pct": 0, "spread_pct": float("inf")}, "SPREAD_TOO_WIDE"),
+    ],
+)
+def test_market_and_liquidity_rules(kw, reason):
+    rules = {"market_direction_pct": 0.25, "min_traded_value_crore": 10, "max_spread_pct": 0.15, "traded_value_crore": 50}
+    r = check_trade(risk_in(**(rules | kw)), Budget(100_000, 0, 10))
+    assert r.reason == reason
+    json.dumps(r.to_dict(), allow_nan=False)  # stored as JSON
+
+
+def test_stop_price_is_on_the_price_step_and_never_tighter():
+    assert on_tick(994.03, 0.05, "BUY") == 994.0
+    assert on_tick(994.03, 0.05, "SELL") == 994.05
+    assert on_tick(994.05, 0.05, "BUY") == on_tick(994.05, 0.05, "SELL") == 994.05
+    assert on_tick(5003, 0.5, "BUY") == 5003
+
+
+def test_spread_from_the_order_book():
+    assert spread_pct({"last_price": 100}) is None
+    assert spread_pct({"depth": {"buy": [{"price": 99.9}], "sell": [{"price": 100.1}]}}) == 0.2
+    assert spread_pct({"depth": {"buy": [{"price": 100}], "sell": [{"price": 0}]}}) == float("inf")

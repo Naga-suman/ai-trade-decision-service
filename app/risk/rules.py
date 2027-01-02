@@ -50,6 +50,12 @@ class RiskInput:
     max_sl_atr: float
     analysis_agreement: float | None = None  # share of analysis signals pointing the trade's way
     min_analysis_agreement: float = 0.0  # 0 = rule off
+    index_change_pct: float | None = None  # the market index against yesterday's close
+    market_direction_pct: float = 0.0  # 0 = rule off
+    traded_value_crore: float | None = None
+    min_traded_value_crore: float = 0.0  # 0 = rule off
+    spread_pct: float | None = None  # None = the quote had no order book
+    max_spread_pct: float = 0.0  # 0 = rule off
 
 
 @dataclass
@@ -100,6 +106,22 @@ def check_trade(r: RiskInput, budget: Budget) -> RiskResult:
         agree = r.analysis_agreement
         add(
             "ANALYSIS_DISAGREES", agree is not None and agree >= r.min_analysis_agreement, agree, f">= {r.min_analysis_agreement}"
+        )
+    if r.market_direction_pct > 0:
+        move, limit = r.index_change_pct, r.market_direction_pct
+        with_market = move is not None and (move > -limit if r.side == "BUY" else move < limit)
+        add("AGAINST_MARKET", with_market, move, f"index {'> -' if r.side == 'BUY' else '< +'}{limit}%")
+    if r.min_traded_value_crore > 0:
+        value = r.traded_value_crore
+        enough = value is not None and value >= r.min_traded_value_crore
+        add("TOO_FEW_SHARES_TRADED", enough, value, f">= Rs {r.min_traded_value_crore} crore a day")
+    if r.max_spread_pct > 0 and r.spread_pct is not None:
+        two_sided = math.isfinite(r.spread_pct)
+        add(
+            "SPREAD_TOO_WIDE",
+            r.spread_pct <= r.max_spread_pct,
+            r.spread_pct if two_sided else "no buyers or no sellers",
+            f"<= {r.max_spread_pct}%",
         )
     has_funds = budget.available_funds >= r.ltp
     add("INSUFFICIENT_FUNDS", has_funds, round(budget.available_funds, 2), f">= ltp {r.ltp}")

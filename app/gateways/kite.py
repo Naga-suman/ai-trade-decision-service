@@ -32,6 +32,9 @@ class BrokerGateway(Protocol):
     async def orders(self) -> list[dict[str, Any]]: ...
     async def order_history(self, order_id: str) -> list[dict[str, Any]]: ...
     async def place_order(self, order: dict[str, Any]) -> str: ...
+    async def modify_order(self, order_id: str, changes: dict[str, Any]) -> None: ...
+    async def cancel_order(self, order_id: str) -> None: ...
+    async def tick_size(self, symbol: str) -> float: ...
     async def order_charges(self, orders: list[dict[str, Any]]) -> list[dict[str, Any]]: ...
     async def health(self) -> bool: ...
 
@@ -46,6 +49,7 @@ class KiteGateway:
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.exchange = exchange
+        self._ticks: dict[str, float] = {}
         headers = {"X-API-Key": api_key} if api_key else {}
         self._client = client or httpx.AsyncClient(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout)
         if client is not None:
@@ -113,6 +117,31 @@ class KiteGateway:
             raise GatewayError("place order returned no order_id", unknown_outcome=True)
         return str(order_id)
 
+    async def _change(self, method: str, order_id: str, **kwargs: Any) -> None:
+        path = f"/orders/regular/{order_id}"
+        try:
+            resp = await self._client.request(method, path, **kwargs)
+        except httpx.HTTPError as exc:
+            raise GatewayError(f"{method} {path} outcome unknown: {exc}", unknown_outcome=True) from exc
+        if resp.status_code >= 400:
+            raise GatewayError(f"{method} {path} -> {resp.status_code}: {resp.text[:300]}", status_code=resp.status_code)
+
+    async def modify_order(self, order_id: str, changes: dict[str, Any]) -> None:
+        await self._change("PUT", order_id, json=changes)
+
+    async def cancel_order(self, order_id: str) -> None:
+        await self._change("DELETE", order_id)
+
+    async def tick_size(self, symbol: str) -> float:
+        """The stock's price step; a trigger price that is not a multiple of it is rejected."""
+        if symbol not in self._ticks:
+            rows = await self._get("/instruments", {"q": symbol, "exchange": self.exchange, "limit": 100})
+            tick = next((r.get("tick_size") for r in rows if r.get("tradingsymbol") == symbol), None)
+            if not tick:
+                raise GatewayError(f"no tick size for {symbol}")
+            self._ticks[symbol] = float(tick)
+        return self._ticks[symbol]
+
     async def order_charges(self, orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Kite's contract-note calculator: exact brokerage, STT, exchange, SEBI,
         stamp duty and GST for filled orders. A pure calculation, so safe to retry."""
@@ -152,3 +181,31 @@ def available_funds(margins: dict[str, Any]) -> float:
         if isinstance(avail.get(key), int | float):
             return float(avail[key])
     raise GatewayError("margins payload has no usable funds figure")
+
+
+def spread_pct(quote: dict[str, Any]) -> float | None:
+    """Gap between the best buy and sell price, % of the middle. None when the quote has no order book;
+    infinite when one side is empty (locked at a circuit limit)."""
+    depth = quote.get("depth")
+    if not depth:
+        return None
+    bid, ask = _best(depth, "buy"), _best(depth, "sell")
+    if not bid or not ask:
+        return float("inf")
+    return round((ask - bid) / ((ask + bid) / 2) * 100, 3)
+
+
+def crossing_price(quote: dict[str, Any], side: str) -> float:
+    """What a market order would really pay or get: the best sell price for a BUY, the best buy price
+    for a SELL. Paper trades use it, so their results include the spread."""
+    return _best(quote.get("depth") or {}, "sell" if side == "BUY" else "buy") or float(quote["last_price"])
+
+
+def day_change_pct(quote: dict[str, Any]) -> float | None:
+    prev = (quote.get("ohlc") or {}).get("close")
+    return round((float(quote["last_price"]) - prev) / prev * 100, 2) if prev else None
+
+
+def _best(depth: dict[str, Any], side: str) -> float | None:
+    rows = depth.get(side) or []
+    return float(rows[0].get("price") or 0) or None if rows else None

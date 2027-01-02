@@ -4,12 +4,18 @@ Idempotency: every entry order carries tag ``aitd<decision_id>`` and the
 position row (unique entry_tag) is written BEFORE the order is sent, so a
 decision can never place two orders, and an order whose outcome is unknown
 can be found again by its tag.
+
+Live positions also get a stop-loss order at the broker (tag ``aits<position_id>``),
+so they stay protected while this service, the server or the Kite login is down. It
+is always cancelled before this service closes the position itself: a stop left
+behind would open a new position in the other direction.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +41,16 @@ def entry_tag(decision_id: int) -> str:
     return f"aitd{decision_id}"[:20]
 
 
+def stop_tag(position_id: int) -> str:
+    return f"aits{position_id}"[:20]
+
+
+def on_tick(price: float, tick: float, side: str) -> float:
+    """The stop price on the exchange's price step, rounded away from the market (never tighter)."""
+    steps = round(price / tick, 6)
+    return round((math.floor(steps) if side == "BUY" else math.ceil(steps)) * tick, 2)
+
+
 def exit_tag(position_id: int) -> str:
     return f"aitx{position_id}"[:20]
 
@@ -50,6 +66,7 @@ class OrderState:
     status: str | None  # COMPLETE / REJECTED / CANCELLED / OPEN ... / None if unknown
     average_price: float | None = None
     message: str | None = None
+    filled: int = 0
 
 
 def latest_order_state(history: list[dict[str, Any]]) -> OrderState:
@@ -61,7 +78,12 @@ def latest_order_state(history: list[dict[str, Any]]) -> OrderState:
         str(last.get("status") or "").upper() or None,
         float(avg) if avg else None,
         last.get("status_message"),
+        int(last.get("filled_quantity") or 0),
     )
+
+
+def _is_final(status: str | None) -> bool:
+    return (status or "").upper() in {DONE_ORDER, "EXPIRED", *DEAD_ORDER}
 
 
 @dataclass
@@ -200,6 +222,7 @@ class Executor:
                 opened_at=self.clock.now(),
             )
             await self._notify_open(pos, paper=False)
+            await self.protect(pos, first=True)
             return EntryResult(pos, "ORDER_PLACED")
         if state.status in DEAD_ORDER:
             await self.update(pos, status=PositionStatus.FAILED, note=state.message, closed_at=self.clock.now())
@@ -228,6 +251,9 @@ class Executor:
             )
             await self._notify_closed(pos)
             return
+        quantity = await self.release_stop(pos)
+        if not quantity:
+            return  # the stop filled first, or it is still live: never have two exit orders
         tag = exit_tag(pos.id)
         side = "SELL" if pos.side == "BUY" else "BUY"
         await self.update(
@@ -238,7 +264,7 @@ class Executor:
             exit_decision_id=decision_id,
         )
         try:
-            order_id = await self.broker.place_order(self._order(pos.symbol, side, pos.quantity, pos.product, tag))
+            order_id = await self.broker.place_order(self._order(pos.symbol, side, quantity, pos.product, tag))
         except GatewayError as exc:
             if exc.unknown_outcome:
                 await self.update(pos, note=f"exit outcome unknown: {exc}"[:500])
@@ -282,6 +308,112 @@ class Executor:
                 severity="CRITICAL",
                 payload={"position_id": pos.id},
             )
+
+    # -- stop-loss order at the broker ------------------------------------------------
+    async def protect(self, pos: Position, *, first: bool = False) -> None:
+        """Make sure a live OPEN position has its stop-loss order at the broker. Never raises: if it
+        fails, the price check every few minutes still covers the trade, and this is tried again."""
+        if pos.is_paper or pos.status != PositionStatus.OPEN or pos.stop_order_id or not self.s.broker_stop_orders:
+            return
+        tag = stop_tag(pos.id)
+        try:
+            if not first:  # an earlier attempt may have reached the broker without an answer
+                live = [o for o in await self.broker.orders() if o.get("tag") == tag and not _is_final(o.get("status"))]
+                if live:
+                    await self.update(pos, stop_order_id=str(live[-1]["order_id"]))
+                    return
+            side = "SELL" if pos.side == "BUY" else "BUY"
+            order = self._order(pos.symbol, side, pos.quantity, pos.product, tag)
+            trigger = on_tick(pos.stop_loss, await self.broker.tick_size(pos.symbol), pos.side)
+            order_id = await self.broker.place_order({**order, "order_type": "SL-M", "trigger_price": trigger})
+        except GatewayError as exc:
+            await self._stop_problem(pos, str(exc))
+            return
+        await self.update(pos, stop_order_id=order_id)
+        await self.sync_stop(pos)
+
+    async def sync_stop(self, pos: Position) -> OrderState:
+        """Look the stop order up: closes the position if it has filled, forgets it if it is dead."""
+        try:
+            state = latest_order_state(await self.broker.order_history(pos.stop_order_id))
+        except GatewayError as exc:
+            # Yesterday's day order is gone from today's order book: it lapsed at the close.
+            try:
+                known = any(str(o.get("order_id")) == pos.stop_order_id for o in await self.broker.orders())
+            except GatewayError:
+                known = True
+            state = OrderState(None if known else "EXPIRED", message=str(exc))
+        if state.status == DONE_ORDER:
+            price = state.average_price or pos.stop_loss
+            await self.update(
+                pos,
+                status=PositionStatus.CLOSED,
+                exit_price=price,
+                exit_reason="STOP_LOSS",
+                exit_tag=stop_tag(pos.id),
+                exit_order_id=pos.stop_order_id,
+                closed_at=self.clock.now(),
+                realized_pnl=pnl(pos.side, pos.entry_price, price, pos.quantity),
+            )
+            await self._notify_closed(pos)
+        elif _is_final(state.status):
+            await self.update(pos, stop_order_id=None)
+            if state.status == "REJECTED":
+                await self._stop_problem(pos, state.message or "rejected")
+        return state
+
+    async def release_stop(self, pos: Position) -> int:
+        """Cancel the stop order before closing. Returns the shares still to sell or buy back;
+        0 = do not send an exit now (the stop has filled, or is not confirmed cancelled)."""
+        if not pos.stop_order_id:
+            return pos.quantity
+        try:
+            await self.broker.cancel_order(pos.stop_order_id)
+        except GatewayError as exc:
+            log.warning("cancel stop of %s position %s: %s", pos.symbol, pos.id, exc)  # it may just have filled
+        deadline = asyncio.get_running_loop().time() + self.s.order_fill_wait_seconds
+        while True:
+            state = await self.sync_stop(pos)
+            if pos.status != PositionStatus.OPEN:
+                return 0
+            if pos.stop_order_id is None:
+                if state.filled:
+                    # Only what is left may be closed (or protected again): more would open a reverse trade.
+                    note = f"stop order filled {state.filled} of {pos.quantity} before it was cancelled; P&L covers the rest"
+                    await self.update(pos, quantity=pos.quantity - state.filled, note=note)
+                return pos.quantity
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.5)
+        await self.notifier.notify(
+            NotificationKind.EXIT_FAILED,
+            f"Could not cancel the stop order of {pos.symbol}",
+            f"Position {pos.id} is not closed yet: its stop order {pos.stop_order_id} is still live. Will retry.",
+            severity="CRITICAL",
+            payload={"position_id": pos.id},
+        )
+        return 0
+
+    async def move_stop(self, pos: Position, stop_loss: float) -> None:
+        await self.update(pos, stop_loss=stop_loss)
+        if not pos.stop_order_id:
+            return
+        try:
+            trigger = on_tick(stop_loss, await self.broker.tick_size(pos.symbol), pos.side)
+            await self.broker.modify_order(pos.stop_order_id, {"trigger_price": trigger})
+        except GatewayError as exc:
+            # The order stays at the older, looser stop; the regular price check uses the new one.
+            log.warning("could not move the stop order of %s position %s: %s", pos.symbol, pos.id, exc)
+
+    async def _stop_problem(self, pos: Position, why: str) -> None:
+        await self.notifier.notify(
+            NotificationKind.STOP_ORDER_FAILED,
+            f"No stop-loss order at the broker for {pos.symbol}",
+            f"Position {pos.id}: {why[:500]}. Only this service's own price check protects it; will retry.",
+            severity="CRITICAL",
+            payload={"position_id": pos.id},
+            dedupe_key=f"stop-order:{pos.id}:{self.clock.now():%Y-%m-%d-%H}",
+        )
 
     # -- helpers --------------------------------------------------------------------
     async def update(self, pos: Position, **values: Any) -> None:

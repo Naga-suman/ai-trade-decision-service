@@ -32,7 +32,7 @@ from app.ai.registry import AIPanel
 from app.config import Settings
 from app.db import as_utc
 from app.gateways.analysis import AnalysisGateway, together
-from app.gateways.kite import BrokerGateway, GatewayError, available_funds
+from app.gateways.kite import BrokerGateway, GatewayError, available_funds, crossing_price, day_change_pct, spread_pct
 from app.indicators.snapshot import MarketSnapshot, build_snapshot
 from app.market_calendar import Clock, MarketCalendar
 from app.models import Alert, AlertTicker, Decision, JournalOutcome, Position, PositionStatus, TickerStatus
@@ -299,6 +299,9 @@ class EntryEvaluator:
         if open_pos:
             return await self._finish(items, TickerStatus.REJECTED_RISK, "ALREADY_IN_POSITION", ctx=ctx, stage="POSITION")
 
+        if self.s.block_reentry_after_stop and await self._stopped_out_today(symbol):
+            return await self._finish(items, TickerStatus.REJECTED_RISK, "STOPPED_OUT_TODAY", ctx=ctx, stage="POSITION")
+
         ctx.stage = "DATA"
         snapshot = ctx.snapshot = await self.market_snapshot(symbol)
         items = await self._drop_stale_scans(items, snapshot, ctx)
@@ -388,13 +391,19 @@ class EntryEvaluator:
             funds = available_funds(await self.broker.margins())
         except GatewayError as exc:
             raise RetryLater(f"FUNDS_UNAVAILABLE: {exc}") from exc
+        # The AI takes up to a minute: judge the trade on the price now, not the one it was shown.
+        try:
+            quote, index = await together(self.broker.quote(symbol), self.broker.quote(self.s.market_index_symbol))
+        except GatewayError as exc:
+            raise RetryLater(f"QUOTE_UNAVAILABLE: {exc}") from exc
+        ltp = float(quote["last_price"])
         open_count, deployed, today_pnl = await self._exposure()
         budget = ctx.budget = Budget(funds, deployed, self.s.capital_usage_pct)
         atr = snapshot.atr_intraday if product == "INTRADAY" else snapshot.atr_daily
         risk = check_trade(
             RiskInput(
                 side=consensus.action,
-                ltp=snapshot.ltp,
+                ltp=ltp,
                 stop_loss=consensus.stop_loss,
                 target=consensus.target,
                 atr=atr,
@@ -407,6 +416,12 @@ class EntryEvaluator:
                 max_sl_atr=self.s.max_sl_atr_multiple,
                 analysis_agreement=snapshot.agreement(consensus.action, product),
                 min_analysis_agreement=self.s.min_analysis_agreement,
+                index_change_pct=day_change_pct(index),
+                market_direction_pct=self.s.market_direction_pct,
+                traded_value_crore=snapshot.traded_value_crore,
+                min_traded_value_crore=self.s.min_traded_value_crore,
+                spread_pct=spread_pct(quote),
+                max_spread_pct=self.s.max_spread_pct,
             ),
             budget,
         )
@@ -420,7 +435,7 @@ class EntryEvaluator:
                     NotificationKind.INSUFFICIENT_FUNDS,
                     "Trading money is used up",
                     f"Skipped {consensus.action} {symbol}: available funds Rs {funds:,.0f} cannot buy one share "
-                    f"at Rs {snapshot.ltp:,.2f}.",
+                    f"at Rs {ltp:,.2f}.",
                     severity="CRITICAL",
                     payload=risk_doc,
                     dedupe_key=f"funds:{local_day}",
@@ -439,7 +454,7 @@ class EntryEvaluator:
             target=consensus.target,
             time_horizon_minutes=consensus.time_horizon_minutes,
             thesis=" | ".join(consensus.reasoning),
-            ltp=snapshot.ltp,
+            ltp=crossing_price(quote, consensus.action) if dry_run else ltp,
             dry_run=dry_run,
         )
         await update_decision(
@@ -522,6 +537,16 @@ class EntryEvaluator:
         if stale:
             await self._finish(stale, TickerStatus.NO_TRADE, "SCAN_SETUP_GONE", ctx=replace(ctx, items=stale, stage="FILTER"))
         return [it for it in items if it not in stale]
+
+    async def _stopped_out_today(self, symbol: str) -> bool:
+        since = self.calendar.start_of_local_day(self.clock.now())
+        async with self.sessionmaker() as s:
+            hit = await s.scalar(
+                select(Position.id)
+                .where(Position.symbol == symbol, Position.exit_reason == "STOP_LOSS", Position.closed_at >= since)
+                .limit(1)
+            )
+        return hit is not None
 
     async def _exposure(self) -> tuple[int, float, float]:
         """(open position count, rupees deployed, today's P&L) for the current mode.

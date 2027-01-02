@@ -25,7 +25,7 @@ from app.ai.registry import AIPanel
 from app.config import Settings
 from app.db import as_utc, utcnow
 from app.gateways.analysis import AnalysisGateway
-from app.gateways.kite import BrokerGateway, GatewayError
+from app.gateways.kite import BrokerGateway, GatewayError, crossing_price
 from app.indicators.snapshot import build_snapshot
 from app.market_calendar import Clock, MarketCalendar
 from app.models import Alert, AlertTicker, Position, PositionStatus, TickerStatus
@@ -147,7 +147,15 @@ class ExitManager:
                     return False
             if pos.status == PositionStatus.EXIT_PENDING:
                 return await self._reconcile_exit(pos, broker, now)
+            if pos.status == PositionStatus.OPEN and pos.stop_order_id:
+                await self.executor.sync_stop(pos)
+                if pos.status == PositionStatus.CLOSED:
+                    await self._record_broker_stop(pos, now)
+                    return True
             if pos.status == PositionStatus.OPEN and self._flat_at_broker(pos, broker):
+                # Cancel our stop first: left behind, it would open a new position the other way.
+                if not await self.executor.release_stop(pos):
+                    return pos.status == PositionStatus.CLOSED
                 await self.executor.update(pos, status=PositionStatus.CLOSED_EXTERNAL, closed_at=now, exit_reason="EXTERNAL")
                 await self.notifier.notify(
                     NotificationKind.CLOSED_EXTERNALLY,
@@ -207,7 +215,21 @@ class ExitManager:
     async def review(self, pos: Position, manual_reason: str | None = None) -> bool:
         """Review one OPEN position. Returns True if it was closed."""
         with activity_context(evaluation_id=new_evaluation_id(), kind="EXIT"):
-            return await self._review(pos, manual_reason)
+            closed = await self._review(pos, manual_reason)
+            await self.executor.protect(pos)  # still open without a stop order (new day, or an exit that failed)
+            return closed
+
+    async def _record_broker_stop(self, pos: Position, now) -> None:
+        if self.journal:
+            await self.journal.record_exit(
+                pos,
+                trigger="RULE",
+                action="EXIT",
+                reason="STOP_LOSS",
+                ltp=pos.exit_price,
+                held_minutes=minutes_held(pos, now),
+                checks=[],
+            )
 
     async def _review(self, pos: Position, manual_reason: str | None) -> bool:
         now = self.clock.now()
@@ -253,7 +275,8 @@ class ExitManager:
                 final_action=f"EXIT_{reason}",
             )
             log.info("closing %s position %s: %s at ~%s", pos.symbol, pos.id, reason, ltp)
-            await self.executor.close_position(pos, reason, ltp, decision_id=d.id)
+            fill = crossing_price(quote, "SELL" if pos.side == "BUY" else "BUY") if quote and pos.is_paper else ltp
+            await self.executor.close_position(pos, reason, fill, decision_id=d.id)
             if self.journal:
                 await self.journal.record_exit(
                     pos,
@@ -280,7 +303,8 @@ class ExitManager:
                     checks=checks,
                 )
             return False
-        return await self._ai_review(pos, snapshot, ltp, now, checks)
+        fill = crossing_price(quote, "SELL" if pos.side == "BUY" else "BUY") if pos.is_paper else ltp
+        return await self._ai_review(pos, snapshot, ltp, fill, now, checks)
 
     def _hard_checks(self, pos: Position, ltp: float | None, now) -> list[dict[str, Any]]:
         days = None
@@ -293,7 +317,9 @@ class ExitManager:
         """The hard exit to take: the first rule (in priority order) that forces one."""
         return next((c["rule"] for c in checks if not c["passed"]), None)
 
-    async def _ai_review(self, pos: Position, snapshot, ltp: float, now, checks: list[dict[str, Any]] | None = None) -> bool:
+    async def _ai_review(
+        self, pos: Position, snapshot, ltp: float, fill: float, now, checks: list[dict[str, Any]] | None = None
+    ) -> bool:
         held = minutes_held(pos, now)
         system, user = render(
             "exit",
@@ -336,10 +362,10 @@ class ExitManager:
             final_action=action,
         )
         if action == "EXIT":
-            await self.executor.close_position(pos, "AI_EXIT", ltp, decision_id=d.id)
+            await self.executor.close_position(pos, "AI_EXIT", fill, decision_id=d.id)
         elif action == "TIGHTEN_SL":
             log.info("tightening %s SL %s -> %s", pos.symbol, pos.stop_loss, consensus.new_stop_loss)
-            await self.executor.update(pos, stop_loss=consensus.new_stop_loss)
+            await self.executor.move_stop(pos, consensus.new_stop_loss)
         if self.journal:
             if action == "EXIT":
                 reason = "AI_EXIT"

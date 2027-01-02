@@ -171,6 +171,7 @@ class PositionCols:
     last_price: Mapped[float | None] = mapped_column(Float)
     unrealized_pnl: Mapped[float | None] = mapped_column(Float)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    stop_order_id: Mapped[str | None] = mapped_column(String(40))  # live stop-loss order waiting at the broker
     exit_tag: Mapped[str | None] = mapped_column(String(20))
     exit_order_id: Mapped[str | None] = mapped_column(String(40))
     exit_price: Mapped[float | None] = mapped_column(Float)
