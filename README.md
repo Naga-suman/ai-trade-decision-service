@@ -98,7 +98,7 @@ Each stock in an alert has its own status (`alert_tickers.status`):
 | `EVALUATING` | being processed |
 | `IGNORED` | `LOW_URGENCY` / `DUPLICATE_CLUSTER` (same story already decided) |
 | `NO_TRADE` | the AI panel had no majority, low confidence, or vetoed the news |
-| `REJECTED_RISK` | `KILL_SWITCH`, `NO_PRODUCT_ENABLED`, `ALREADY_IN_POSITION`, `INSUFFICIENT_FUNDS`, `MAX_OPEN_POSITIONS`, `DAILY_LOSS_LIMIT`, `REWARD_RISK_TOO_LOW`, `STOP_LOSS_*`, `ANALYSIS_DISAGREES`, … |
+| `REJECTED_RISK` | `KILL_SWITCH`, `NO_PRODUCT_ENABLED`, `ALREADY_IN_POSITION`, `INSUFFICIENT_FUNDS`, `MAX_OPEN_POSITIONS`, `DAILY_LOSS_LIMIT`, `REWARD_RISK_TOO_LOW`, `STOP_LOSS_*`, `ANALYSIS_DISAGREES`, `AGAINST_MARKET`, `TOO_FEW_SHARES_TRADED`, `SPREAD_TOO_WIDE`, `STOPPED_OUT_TODAY`, … |
 | `DATA_UNAVAILABLE` | indicators, quote, funds or AI were unavailable. Retried every 3 min, up to 5 times, then final with a notification |
 | `DRY_RUN` | a paper position was opened |
 | `ORDER_PLACED` / `ORDER_FAILED` | real order sent, or rejected |
@@ -107,6 +107,10 @@ The alert row summarises its stocks: `status` (`RECEIVED`/`DEFERRED`/`PROCESSING
 and `outcome_summary` (for example `INFY: ORDER_PLACED, TCS: NO_TRADE (NO_MAJORITY)`).
 
 ## Money rule
+
+**Stop orders:** each live position also has a stop-loss (SL-M) order at Zerodha, tag `aits<position id>`, so it
+stays protected while this service or the Kite login is down. It is a day order: a delivery position gets a new
+one at the first check after the daily login, and is unprotected until then. Switch: `BROKER_STOP_ORDERS`.
 
 Each trade may use at most `CAPITAL_USAGE_PCT` (10%) of the funds available at the moment it is placed. For
 example, with Rs 1,00,000 free a trade gets up to Rs 10,000; the next one gets 10% of what is left.
